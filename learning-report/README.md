@@ -35,7 +35,7 @@
 
 <div align="center">
 
-![图 1 团队总体学习路线与知识架构](images/01_learning_roadmap_architecture.png)
+<a href="images/01_learning_roadmap_architecture.png"><img src="images/01_learning_roadmap_architecture.png" alt="图 1 团队总体学习路线与知识架构" width="740"></a>
 
 **图 1 团队总体学习路线与知识架构**
 
@@ -45,8 +45,8 @@
 
 **表 1 核心学习方向与关键机制**
 
-| 学习方向 | 要回答的问题 | 主要例子 |
-| :--- | :--- | :--- |
+| 学习方向 | <div align="center">要回答的问题</div> | <div align="center">主要例子</div> |
+| :---: | :--- | :--- |
 | 数据库内核 | SQL 如何访问存储，商品在不同快照下可见哪一版？ | 商品列表查询、LSM 多版本归并、崩溃恢复 |
 | 向量与混合检索 | 怎样在给定延迟和吞吐预算下找足满足条件的候选？ | HNSW 和 IVF、低选择率过滤、单 SQL 双索引 |
 | 多模态 AI 列 | 模型输出何时可以成为可查询、可索引的数据？ | 图文召回、条件写回、删除后同主键重新插入、租约恢复 |
@@ -59,7 +59,7 @@
 
 <div align="center">
 
-![图 2 seekdb 单进程分层架构与 SQL 执行链路](images/02_seekdb_architecture_sql_pipeline.png)
+<a href="images/02_seekdb_architecture_sql_pipeline.png"><img src="images/02_seekdb_architecture_sql_pipeline.png" alt="图 2 seekdb 单进程分层架构与 SQL 执行链路" width="740"></a>
 
 **图 2 seekdb 单进程分层架构与 SQL 执行链路**
 
@@ -73,8 +73,8 @@
 
 **表 2 典型存储组织方式对比**
 
-| 存储组织 | 前台写入 | 读取与后台维护 |
-| :--- | :--- | :--- |
+| 存储组织 | <div align="center">前台写入</div> | <div align="center">读取与后台维护</div> |
+| :---: | :--- | :--- |
 | 采用 B+Tree 页组织的典型原地更新引擎 | 定位并修改缓冲页，按 WAL 规则刷盘 | 按键查找和范围扫描有稳定的树形入口，离散写入可能增加页分裂和刷盘成本 |
 | LSM-Tree | 在 MemTable 生成有序增量，通过日志保护事务结果 | 读取多个有序来源，由合并任务降低表片数量、回收空间 |
 | seekdb 的主键和索引访问 | 基表和索引记录以各自的键组织，同一事务维护需要同步更新的记录 | 在确定的读快照中访问内存和持久数据，再合并所需的行版本 |
@@ -93,7 +93,7 @@
 
 <div align="center">
 
-![图 3 LSM-Tree 分层存储与 MVCC 快照读](images/03_lsm_mvcc_storage.png)
+<a href="images/03_lsm_mvcc_storage.png"><img src="images/03_lsm_mvcc_storage.png" alt="图 3 LSM-Tree 分层存储与 MVCC 快照读" width="740"></a>
 
 **图 3 LSM-Tree 分层存储与 MVCC 快照读**
 
@@ -142,10 +142,10 @@ LIMIT 20;
 　　记 `f(t,D)` 为词项 `t` 在文档 `D` 中的频次，`len(D)` 和 `avgdl` 分别为文档长度与平均文档长度。可用下式表示常见的 BM25 评分。
 
 $$
-\operatorname{BM25}(D,Q)
-=\sum_{t\in Q}\operatorname{IDF}(t)\,
+\mathrm{BM25}(D,Q)
+=\sum_{t\in Q}\mathrm{IDF}(t)\,
   \frac{ f(t,D)(k_1+1)}
-       {f(t,D)+k_1\bigl(1-b+b\,\operatorname{len}(D)/\operatorname{avgdl}\bigr)} .
+       {f(t,D)+k_1\bigl(1-b+b\,\mathrm{len}(D)/\mathrm{avgdl}\bigr)} .
 $$
 
 　　IDF 衡量词项能区分多少文档，稀有词通常更有辨识度。`k_1` 控制词频收益的饱和速度，`b` 控制文档长度归一化的强度。倒排执行还会按文档或按词项累计贡献，也可用分数上界跳过进不了 Top-K 的块。正文一改，可能要增删许多倒排项，所以索引收益应结合读写比判断。团队检查列表计划时，也会同时看索引范围有多窄、回表有多少行，以及索引要随哪些业务写入维护。
@@ -158,8 +158,8 @@ $$
 
 **表 3 事务隔离语义与并发现象**
 
-| 隔离语义 | 普通一致性读的视图 | 并发现象 |
-| :--- | :--- | :--- |
+| 隔离语义 | <div align="center">普通一致性读的视图</div> | <div align="center">并发现象</div> |
+| :---: | :--- | :--- |
 | Read Committed（RC） | 语句级已提交快照 | 避免脏读。两次语句之间仍可出现不可重复读或幻读 |
 | 标准 Repeatable Read（RR） | 保护事务已经读过的数据 | 避免脏读和不可重复读。传统标准现象定义允许幻读 |
 | Snapshot Isolation（SI） | 事务共享读快照，也能看到自身写入 | 重扫相同谓词时其他事务的新提交不可见，跨行写偏斜仍可发生 |
@@ -183,7 +183,7 @@ $$
 
 <div align="center">
 
-![图 4 WAL 日志、检查点与崩溃恢复](images/04_wal_crash_recovery.png)
+<a href="images/04_wal_crash_recovery.png"><img src="images/04_wal_crash_recovery.png" alt="图 4 WAL 日志、检查点与崩溃恢复" width="740"></a>
 
 **图 4 WAL 日志、检查点与崩溃恢复**
 
@@ -201,14 +201,14 @@ $$
 
 ### 2.2 欧氏距离、余弦与内积
 
-　　设 $q$ 是查询向量，$x$ 是文档向量，维数均为 $d$。余弦要求两者非零。查找时先明确数值的排序方向，以及模型是否用模长表达了有意义的信号。
+　　设 $q$ 是查询向量， $x$ 是文档向量，维数均为 $d$。余弦要求两者非零。查找时先明确数值的排序方向，以及模型是否用模长表达了有意义的信号。
 
 <div align="center">
 
 **表 4 常用向量相似度度量**
 
-| 度量 | 公式 | 排序与用途 |
-| :--- | :--- | :--- |
+| 度量 | 公式 | <div align="center">排序与用途</div> |
+| :---: | :---: | :--- |
 | L2 欧氏距离 | $\sqrt{\sum_{i=1}^{d}(q_i-x_i)^2}$ | 升序。比较直线距离，方向和模长差均起作用 |
 | 余弦相似度 | $\dfrac{q^\top x}{\lVert q\rVert_2\lVert x\rVert_2}$ | 降序。比较方向，对正比例缩放不敏感。余弦距离 $1-\cos(q,x)$ 则按升序 |
 | 内积 | $q^\top x=\sum_{i=1}^{d}q_i x_i$ | 降序。方向相近和较大模长可以同时提高分数 |
@@ -232,7 +232,7 @@ $$
 　　ANN（近似最近邻）利用图边、质心桶或向量编码压缩搜索空间。我们以相同快照、度量、过滤和并列规则得到精确前 $K$ 的唯一记录集合 $G_K(q)$，再取得近似结果 $A_K(q)$。真值集合非空时，用两组结果的交集计算召回率。
 
 $$
-\operatorname{Recall@K}(q)=\frac{|A_K(q)\cap G_K(q)|}{|G_K(q)|}.
+\mathrm{Recall@K}(q)=\frac{|A_K(q)\cap G_K(q)|}{|G_K(q)|}.
 $$
 
 　　满足过滤的记录不足 $K$ 时，分母用实际真值数。这个召回率回答算法找回了多少精确近邻。检索应用也会对人工标注算 Recall@K，此时真值是相关文档，有助于发现模型表示和召回策略的业务偏差。如果视觉模型把主图风格放得比颜色更近，一个近邻 Recall 很高的索引仍可能找不全所有蓝色款式。
@@ -245,7 +245,7 @@ $$
 
 <div align="center">
 
-![图 5 HNSW 多层图导航与 IVF 空间分区](images/05_vector_index_hnsw_ivf.png)
+<a href="images/05_vector_index_hnsw_ivf.png"><img src="images/05_vector_index_hnsw_ivf.png" alt="图 5 HNSW 多层图导航与 IVF 空间分区" width="740"></a>
 
 **图 5 HNSW 多层图导航与 IVF 空间分区**
 
@@ -257,8 +257,8 @@ $$
 
 **表 5 seekdb 向量索引与工程权衡**
 
-| 索引形态 | 候选计算 | 工程取舍 |
-| :--- | :--- | :--- |
+| 索引形态 | <div align="center">候选计算</div> | <div align="center">工程取舍</div> |
+| :---: | :--- | :--- |
 | `HNSW` | 逐层走图，沿邻接边计算距离 | 延迟和召回易通过搜索预算调整，图边及原向量占内存 |
 | `HNSW_SQ` | 图搜索使用标量量化编码 | 降低向量访存和编码开销，代价是逐维量化误差 |
 | `HNSW_BQ` | 图搜索使用二值等紧凑编码 | 存储更小，细微距离差可能需要更大候选池或原向量重算 |
@@ -285,8 +285,8 @@ $$
 
 **表 6 向量检索标量过滤策略**
 
-| 过滤策略 | 执行顺序 | 适用条件 |
-| :--- | :--- | :--- |
+| 过滤策略 | <div align="center">执行顺序</div> | <div align="center">适用条件</div> |
+| :---: | :--- | :--- |
 | 前置过滤 | 先得到满足条件的记录，再计算距离或限制候选接收 | 集合很小时可直接精确计算。在图中剔除作为桥接的不命中节点可能切断导航 |
 | 后置过滤 | 先取限定数量的近邻，再剔除未满足条件的记录 | 适合放行比例高的场景。低放行率会使结果数量不足 |
 | 迭代或融合过滤 | 探索时判断候选是否符合条件，必要时继续扩展 | 可保留不命中节点作为路由，只将命中点放入结果堆。需设定延迟和探索上限 |
@@ -295,7 +295,7 @@ $$
 
 <div align="center">
 
-![图 6 标量过滤与多路混合检索](images/06_hybrid_search_filtering_pipeline.png)
+<a href="images/06_hybrid_search_filtering_pipeline.png"><img src="images/06_hybrid_search_filtering_pipeline.png" alt="图 6 标量过滤与多路混合检索" width="740"></a>
 
 **图 6 标量过滤与多路混合检索**
 
@@ -303,10 +303,10 @@ $$
 
 　　对“轻便防水，型号 X3-40”，向量召回补足不同措辞，全文召回补足型号和术语。如图 6 所示，两路先分别应用租户、状态和授权谓词，再各自截断候选，最后按业务标识去重。融合原始分数时，L2 与 BM25 的方向、分布和尺度不同，应先转换为同向并校准。有训练数据时可用校准函数表达通道偏好，逐请求归一化则要处理极端分值与空通道。
 
-　　倒数排名融合（RRF）只使用各通道排名。令 $r_j(d)$ 为文档 $d$ 在第 $j$ 路的名次，从 1 起算，$c$ 为正的平滑常数。某文档缺席一路，则该路贡献为零。
+　　倒数排名融合（RRF）只使用各通道排名。令 $r_j(d)$ 为文档 $d$ 在第 $j$ 路的名次，从 1 起算， $c$ 为正的平滑常数。某文档缺席一路，则该路贡献为零。
 
 $$
-\operatorname{RRF}(d)=\sum_{j:\,d\in L_j}\frac{1}{c+r_j(d)} .
+\mathrm{RRF}(d)=\sum_{j:\,d\in L_j}\frac{1}{c+r_j(d)} .
 $$
 
 　　多通道都排在前面的记录获得多项贡献，增大 $c$ 会缩小靠前名次之间的差距。排名转换让融合可以比较不同量纲的通道，分数原有的级差也随之被压平。业务确信某路信号更重要时，可加权其倒数项。融合后仅对小规模、有权访问的候选调用 `AI_RERANK`，将模型调用成本限制在有限范围。精排能调整候选次序，但遗漏的文档要回到召回阶段解决。
@@ -323,7 +323,7 @@ $$
 
 <div align="center">
 
-![图 7 Recall、QPS 与 P99 权衡机理示意](images/07_recall_qps_p99_tradeoff.png)
+<a href="images/07_recall_qps_p99_tradeoff.png"><img src="images/07_recall_qps_p99_tradeoff.png" alt="图 7 Recall、QPS 与 P99 权衡机理示意" width="740"></a>
 
 **图 7 Recall、QPS 与 P99 权衡机理示意**
 
@@ -345,7 +345,7 @@ $$
 
 <div align="center">
 
-![图 8 多模态商品表派生与图文联合检索](images/08_multimodal_ai_column_retrieval.png)
+<a href="images/08_multimodal_ai_column_retrieval.png"><img src="images/08_multimodal_ai_column_retrieval.png" alt="图 8 多模态商品表派生与图文联合检索" width="740"></a>
 
 **图 8 多模态商品表派生与图文联合检索**
 
@@ -437,7 +437,7 @@ LIMIT 10;
 
 <div align="center">
 
-![图 9 AI 列两阶段事务与并发写回时序](images/09_ai_column_concurrency_sequence.png)
+<a href="images/09_ai_column_concurrency_sequence.png"><img src="images/09_ai_column_concurrency_sequence.png" alt="图 9 AI 列两阶段事务与并发写回时序" width="740"></a>
 
 **图 9 AI 列两阶段事务与并发写回时序**
 
@@ -468,7 +468,7 @@ SET SESSION ai_column_strict_read = OFF;
 
 <div align="center">
 
-![图 10 AI 列任务接管、恢复与重试](images/10_ai_column_recovery_lifecycle.png)
+<a href="images/10_ai_column_recovery_lifecycle.png"><img src="images/10_ai_column_recovery_lifecycle.png" alt="图 10 AI 列任务接管、恢复与重试" width="740"></a>
 
 **图 10 AI 列任务接管、恢复与重试**
 
@@ -493,8 +493,8 @@ ALTER TABLE products RETRY AI COLUMN text_emb WHERE id = 42;
 
 **表 7 AI 列并发与故障核查要点**
 
-| 场景 | 检查点 | 预期结果 |
-| :--- | :--- | :--- |
+| 场景 | <div align="center">检查点</div> | <div align="center">预期结果</div> |
+| :---: | :--- | :--- |
 | 依赖列更新或业务回滚 | 源变更和任务是否共用事务 | 提交后旧值失效，回滚时撤销本次任务 |
 | 旧响应晚回或定义发生变化 | 请求、定义版本和领取归属是否匹配 | 旧任务不更新当前行 |
 | 同批多个 AI 列完成时间不同 | 组内各列是否已达到终态 | 一次提交整组，成功和失败可同批发布 |
