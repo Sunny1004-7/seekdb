@@ -35,7 +35,7 @@
 
 <div align="center">
 
-<a href="images/01_learning_roadmap_architecture.png"><img src="images/01_learning_roadmap_architecture.png" alt="图 1 团队总体学习路线与知识架构" width="740"></a>
+<a href="images/01_learning_roadmap_architecture.png"><img src="images/01_learning_roadmap_architecture.png" alt="图 1 团队总体学习路线与知识架构" width="660"></a>
 
 **图 1 团队总体学习路线与知识架构**
 
@@ -59,7 +59,7 @@
 
 <div align="center">
 
-<a href="images/02_seekdb_architecture_sql_pipeline.png"><img src="images/02_seekdb_architecture_sql_pipeline.png" alt="图 2 seekdb 单进程分层架构与 SQL 执行链路" width="740"></a>
+<a href="images/02_seekdb_architecture_sql_pipeline.png"><img src="images/02_seekdb_architecture_sql_pipeline.png" alt="图 2 seekdb 单进程分层架构与 SQL 执行链路" width="660"></a>
 
 **图 2 seekdb 单进程分层架构与 SQL 执行链路**
 
@@ -93,7 +93,7 @@
 
 <div align="center">
 
-<a href="images/03_lsm_mvcc_storage.png"><img src="images/03_lsm_mvcc_storage.png" alt="图 3 LSM-Tree 分层存储与 MVCC 快照读" width="740"></a>
+<a href="images/03_lsm_mvcc_storage.png"><img src="images/03_lsm_mvcc_storage.png" alt="图 3 LSM-Tree 分层存储与 MVCC 快照读" width="660"></a>
 
 **图 3 LSM-Tree 分层存储与 MVCC 快照读**
 
@@ -183,7 +183,7 @@ $$
 
 <div align="center">
 
-<a href="images/04_wal_crash_recovery.png"><img src="images/04_wal_crash_recovery.png" alt="图 4 WAL 日志、检查点与崩溃恢复" width="740"></a>
+<a href="images/04_wal_crash_recovery.png"><img src="images/04_wal_crash_recovery.png" alt="图 4 WAL 日志、检查点与崩溃恢复" width="660"></a>
 
 **图 4 WAL 日志、检查点与崩溃恢复**
 
@@ -245,7 +245,7 @@ $$
 
 <div align="center">
 
-<a href="images/05_vector_index_hnsw_ivf.png"><img src="images/05_vector_index_hnsw_ivf.png" alt="图 5 HNSW 多层图导航与 IVF 空间分区" width="740"></a>
+<a href="images/05_vector_index_hnsw_ivf.png"><img src="images/05_vector_index_hnsw_ivf.png" alt="图 5 HNSW 多层图导航与 IVF 空间分区" width="660"></a>
 
 **图 5 HNSW 多层图导航与 IVF 空间分区**
 
@@ -295,7 +295,7 @@ $$
 
 <div align="center">
 
-<a href="images/06_hybrid_search_filtering_pipeline.png"><img src="images/06_hybrid_search_filtering_pipeline.png" alt="图 6 标量过滤与多路混合检索" width="740"></a>
+<a href="images/06_hybrid_search_filtering_pipeline.png"><img src="images/06_hybrid_search_filtering_pipeline.png" alt="图 6 标量过滤与多路混合检索" width="660"></a>
 
 **图 6 标量过滤与多路混合检索**
 
@@ -323,7 +323,7 @@ $$
 
 <div align="center">
 
-<a href="images/07_recall_qps_p99_tradeoff.png"><img src="images/07_recall_qps_p99_tradeoff.png" alt="图 7 Recall、QPS 与 P99 权衡机理示意" width="740"></a>
+<a href="images/07_recall_qps_p99_tradeoff.png"><img src="images/07_recall_qps_p99_tradeoff.png" alt="图 7 Recall、QPS 与 P99 权衡机理示意" width="660"></a>
 
 **图 7 Recall、QPS 与 P99 权衡机理示意**
 
@@ -345,7 +345,7 @@ $$
 
 <div align="center">
 
-<a href="images/08_multimodal_ai_column_retrieval.png"><img src="images/08_multimodal_ai_column_retrieval.png" alt="图 8 多模态商品表派生与图文联合检索" width="740"></a>
+<a href="images/08_multimodal_ai_column_retrieval.png"><img src="images/08_multimodal_ai_column_retrieval.png" alt="图 8 多模态商品表派生与图文联合检索" width="660"></a>
 
 **图 8 多模态商品表派生与图文联合检索**
 
@@ -437,7 +437,7 @@ LIMIT 10;
 
 <div align="center">
 
-<a href="images/09_ai_column_concurrency_sequence.png"><img src="images/09_ai_column_concurrency_sequence.png" alt="图 9 AI 列两阶段事务与并发写回时序" width="740"></a>
+<a href="images/09_ai_column_concurrency_sequence.png"><img src="images/09_ai_column_concurrency_sequence.png" alt="图 9 AI 列两阶段事务与并发写回时序" width="660"></a>
 
 **图 9 AI 列两阶段事务与并发写回时序**
 
@@ -468,7 +468,7 @@ SET SESSION ai_column_strict_read = OFF;
 
 <div align="center">
 
-<a href="images/10_ai_column_recovery_lifecycle.png"><img src="images/10_ai_column_recovery_lifecycle.png" alt="图 10 AI 列任务接管、恢复与重试" width="740"></a>
+<a href="images/10_ai_column_recovery_lifecycle.png"><img src="images/10_ai_column_recovery_lifecycle.png" alt="图 10 AI 列任务接管、恢复与重试" width="660"></a>
 
 **图 10 AI 列任务接管、恢复与重试**
 
