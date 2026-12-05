@@ -523,26 +523,27 @@ class DatabaseAdapter:
                         return False
         return True
 
+    def wait_for_ready_snapshot(self, conn, deadline, indexes=True):
+        while time.monotonic() < deadline:
+            self.snapshot(conn)
+            tasks = self.tasks(conn)
+            if tasks['failed_task_count']:
+                raise AdapterError('database AI tasks failed; inspect __all_ai_column_task.last_error_code')
+            if tasks['backlog'] == 0:
+                if self.ready_rows(conn, indexes=indexes, deadline=deadline):
+                    return
+                if not indexes:
+                    raise AdapterError('AI task queue drained but required vectors are NULL; '
+                                       'AI evaluation may have exhausted retries. Inspect Mock audit and database AI worker logs')
+            conn.rollback()
+            time.sleep(.1)
+        raise AdapterError('AI/index readiness timeout', 504)
+
     def await_all(self, timeout, indexes=True):
         deadline = time.monotonic() + timeout
         with self.connection() as conn:
-            while time.monotonic() < deadline:
-                self.snapshot(conn)
-                try:
-                    tasks = self.tasks(conn)
-                    if tasks['failed_task_count']:
-                        raise AdapterError('database AI tasks failed; inspect __all_ai_column_task.last_error_code')
-                    if tasks['backlog'] == 0 and self.ready_rows(conn, indexes=indexes, deadline=deadline):
-                        return
-                    if tasks['backlog'] == 0 and not indexes:
-                        # Terminal AI failures remove their task rows. An empty
-                        # queue alone therefore does not establish success.
-                        raise AdapterError('AI task queue drained but required vectors are NULL; '
-                                           'AI evaluation may have exhausted retries. Inspect Mock audit and database AI worker logs')
-                finally:
-                    conn.rollback()
-                time.sleep(.1)
-        raise AdapterError('AI/index readiness timeout', 504)
+            self.wait_for_ready_snapshot(conn, deadline, indexes)
+            conn.rollback()
 
     def mock_health(self):
         # This is a health probe only. Embedding requests remain in the database.
@@ -842,15 +843,12 @@ class DatabaseAdapter:
             with self.connection() as conn:
                 for token in body['commit_tokens']:
                     self.event(conn, token, identity)
-            self.await_all(max(0,deadline-time.monotonic()))
-            # The driver finishes one checkpoint before establishing the next.
-            self.close_snapshots()
             manager = self.connection()
             conn = manager.__enter__()
             try:
-                self.snapshot(conn)
-                if self.tasks(conn)['backlog'] != 0 or not self.ready_rows(conn,deadline=deadline):
-                    raise AdapterError('readiness changed while establishing checkpoint')
+                # Pin the very snapshot whose rows and indexes we verified.
+                self.wait_for_ready_snapshot(conn, deadline)
+                self.close_snapshots()
             except Exception:
                 manager.__exit__(None,None,None)
                 raise
