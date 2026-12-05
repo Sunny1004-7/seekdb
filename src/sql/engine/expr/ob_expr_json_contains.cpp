@@ -16,6 +16,7 @@
 
 #define USING_LOG_PREFIX SQL_ENG
 #include "ob_expr_json_contains.h"
+#include <cstring>
 #include <optional>
 #include "sql/engine/expr/ob_expr_json_func_helper.h"
 #include "ob_expr_json_native_path.h"
@@ -27,6 +28,66 @@ namespace oceanbase
 {
 namespace sql
 {
+
+namespace
+{
+using JsonQuery = common::json::Query;
+using QueryOwner = std::optional<rust::Box<JsonQuery>>;
+
+// Two-argument CONTAINS has its own per-execution expression context. The
+// three-argument form uses the existing path context at the same expression ID.
+struct ContainsCandidateCtx : ObExprOperatorCtx
+{
+  static constexpr int32_t MAX_BYTES = 256;
+  char bytes_[MAX_BYTES];
+  int32_t length_ = -1;
+  uint32_t depth_limit_ = 0;
+  QueryOwner parsed_;
+};
+
+int get_contains_candidate(const ObExpr &expr, ObEvalCtx &ctx, MultimodeAlloctor &allocator,
+                           QueryOwner &local, const JsonQuery *&candidate, bool &is_null)
+{
+  int ret = OB_SUCCESS;
+  const ObExpr &arg = *expr.args_[1];
+  ContainsCandidateCtx *cache = nullptr;
+  ObString text;
+  uint32_t depth_limit = 0;
+  if (expr.arg_cnt_ == 2 && expr.expr_ctx_id_ != ObExpr::INVALID_EXP_CTX_ID
+      && arg.is_const_expr() && arg.datum_meta_.type_ == ObVarcharType
+      && !arg.obj_meta_.has_lob_header()) {
+    ObDatum *datum = nullptr;
+    if (OB_FAIL(arg.eval(ctx, datum))) {
+    } else if (datum->is_null()) {
+      is_null = true;
+    } else if (datum->get_string().length() <= ContainsCandidateCtx::MAX_BYTES) {
+      text = datum->get_string();
+      depth_limit = ObJsonExprHelper::get_json_text_depth_limit(ObJsonExprHelper::get_json_max_depth_config());
+      cache = static_cast<ContainsCandidateCtx *>(ctx.exec_ctx_.get_expr_op_ctx(expr.expr_ctx_id_));
+      if (cache == nullptr) {
+        ret = ctx.exec_ctx_.create_expr_op_ctx(expr.expr_ctx_id_, cache);
+      }
+    }
+  }
+  if (OB_SUCC(ret) && !is_null) {
+    if (cache != nullptr && cache->parsed_ && cache->length_ == text.length()
+        && cache->depth_limit_ == depth_limit
+        && std::memcmp(cache->bytes_, text.ptr(), text.length()) == 0) {
+      candidate = &**cache->parsed_;
+    } else if (OB_FAIL(get_native_json_query(expr, ctx, allocator, 1, local, is_null))) {
+    } else if (!is_null && cache != nullptr) {
+      std::memcpy(cache->bytes_, text.ptr(), text.length());
+      cache->length_ = text.length();
+      cache->depth_limit_ = depth_limit;
+      cache->parsed_ = std::move(local);
+      candidate = &**cache->parsed_;
+    } else if (!is_null) {
+      candidate = &**local;
+    }
+  }
+  return ret;
+}
+} // namespace
 
 ObExprJsonContains::ObExprJsonContains(ObIAllocator &alloc)
     : ObFuncExprOperator(alloc, T_FUN_SYS_JSON_CONTAINS, N_JSON_CONTAINS, MORE_THAN_ONE, VALID_FOR_GENERATED_COL, NOT_ROW_DIMENSION)
@@ -72,15 +133,16 @@ int ObExprJsonContains::eval_json_contains(const ObExpr &expr, ObEvalCtx &ctx, O
   bool is_null_result = false;
   ObEvalCtx::TempAllocGuard tmp_alloc_g(ctx);
   MultimodeAlloctor temp_allocator(tmp_alloc_g.get_allocator());
-  std::optional<rust::Box<common::json::Query>> json_target;
-  std::optional<rust::Box<common::json::Query>> json_candidate;
+  QueryOwner json_target;
+  QueryOwner local_candidate;
+  const JsonQuery *json_candidate = nullptr;
   if (OB_FAIL(get_native_json_query(
           expr, ctx, temp_allocator, 0, json_target, is_null_result))) {
   } else if (!ObJsonExprHelper::is_convertible_to_json(expr.args_[1]->datum_meta_.type_)) {
     ret = OB_ERR_INVALID_TYPE_FOR_JSON;
     LOG_USER_ERROR(OB_ERR_INVALID_TYPE_FOR_JSON, 2, N_JSON_CONTAINS);
-  } else if (!is_null_result && OB_FAIL(get_native_json_query(
-                 expr, ctx, temp_allocator, 1, json_candidate, is_null_result))) {
+  } else if (!is_null_result && OB_FAIL(get_contains_candidate(
+                 expr, ctx, temp_allocator, local_candidate, json_candidate, is_null_result))) {
   }
 
   common::json::BoolResult comparison = common::json::BoolResult();
@@ -100,11 +162,11 @@ int ObExprJsonContains::eval_json_contains(const ObExpr &expr, ObEvalCtx &ctx, O
       } else if (OB_FAIL(find_and_add_native_path_cache(
                      path_cache, json_path, path_val, 2, false))) {
       } else {
-        comparison = (*json_target)->contains_at_path(**json_candidate, *json_path);
+        comparison = (*json_target)->contains_at_path(*json_candidate, *json_path);
       }
     }
   } else if (!is_null_result && OB_SUCC(ret)) {
-    comparison = (*json_target)->contains(**json_candidate);
+    comparison = (*json_target)->contains(*json_candidate);
   }
 
   if (OB_FAIL(ret)) {

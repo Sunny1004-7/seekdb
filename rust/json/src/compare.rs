@@ -124,9 +124,32 @@ pub fn contains_with<C: ScalarComparator>(
     candidate: BinaryValue<'_>,
     scalar: &mut C,
 ) -> Result<bool, OrderError<C::Error>> {
+    // Flat string arrays need neither a traversal stack nor cycle detection.
+    // Hand mixed and nested values back to the full SQL comparison rules.
+    if target.json_type()? == JsonType::Array && candidate.json_type()? == JsonType::String {
+        if let Some(found) = contains_string_in_array(target, candidate)? {
+            return Ok(found);
+        }
+    }
     let mut result = false;
     contains_with_state(target, candidate, &mut result, scalar)?;
     Ok(result)
+}
+
+fn contains_string_in_array(
+    target: BinaryValue<'_>,
+    candidate: BinaryValue<'_>,
+) -> Result<Option<bool>, BinaryError> {
+    for index in 0..target.len()? {
+        let child = target.value(index)?;
+        if child.json_type()? != JsonType::String {
+            return Ok(None);
+        }
+        if child.string_bytes()? == candidate.string_bytes()? {
+            return Ok(Some(true));
+        }
+    }
+    Ok(Some(false))
 }
 
 pub fn overlaps_with<C: ScalarComparator>(

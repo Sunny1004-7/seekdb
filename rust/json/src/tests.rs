@@ -871,6 +871,22 @@ fn sql_json_path_parser_builds_complete_ast() {
 }
 
 #[test]
+fn contains_string_handles_flat_and_mixed_arrays_in_order() {
+    let candidate = Query::from_text(br#""tag""#, ParseOptions::default()).unwrap();
+    for (document, expected) in [
+        (r#"[]"#, false),
+        (r#"["tag","tag"]"#, true),
+        (r#"["标签","Tag"]"#, false),
+        (r#"["标签",["tag"]]"#, true),
+        (r#"["other",{"name":"tag"}]"#, false),
+        (r#"[null,1,"tag"]"#, true),
+    ] {
+        let target = Query::from_text(document.as_bytes(), ParseOptions::default()).unwrap();
+        assert_eq!(target.contains(&candidate, None).unwrap(), Some(expected), "{document}");
+    }
+}
+
+#[test]
 fn containment_membership_and_overlap_preserve_sql_semantics() {
     let query = |text: &str| Query::from_text(text.as_bytes(), ParseOptions::default()).unwrap();
     let target = query(r#"{"a":[1,{"b":2},[3,4]],"c":{"d":5}}"#);
