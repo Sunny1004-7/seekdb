@@ -1,0 +1,2 @@
+# These CSVs have CRLF record terminators and LF within quoted fields.
+*.csv -text
