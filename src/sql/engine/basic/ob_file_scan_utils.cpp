@@ -523,7 +523,7 @@ std::string make_unique_column_name(const std::string &source_name,
   return candidate;
 }
 
-int json_node_to_value(const ObIJsonBase &node, ParsedValue &value)
+int json_node_to_value(const ObIJsonBase &node, ObIAllocator &allocator, ParsedValue &value)
 {
   int ret = OB_SUCCESS;
   value = ParsedValue();
@@ -586,9 +586,17 @@ int json_node_to_value(const ObIJsonBase &node, ParsedValue &value)
       break;
     }
     case ObJsonNodeType::J_ARRAY:
-    case ObJsonNodeType::J_OBJECT:
-      ret = OB_NOT_SUPPORTED;
+    case ObJsonNodeType::J_OBJECT: {
+      // Expose complete JSON text to the file scan's string column. The
+      // destination JSON column can then store arrays and objects losslessly.
+      ObJsonBuffer json(&allocator);
+      if (OB_FAIL(node.print(json, true))) {
+      } else {
+        value.type_ = ObFileColumnType::VARCHAR;
+        value.text_.assign(json.ptr(), json.length());
+      }
       break;
+    }
     default:
       ret = OB_NOT_SUPPORTED;
       break;
@@ -624,7 +632,7 @@ int parse_json_object(const std::string &line, std::vector<ParsedJsonField> &fie
         ret = OB_ERR_UNEXPECTED;
       } else {
         field.name_.assign(key.ptr(), key.length());
-        if (OB_FAIL(json_node_to_value(*child, field.value_))) {
+        if (OB_FAIL(json_node_to_value(*child, allocator, field.value_))) {
           LOG_WARN("unsupported jsonl field value", K(ret), K(key));
         } else {
           fields.push_back(field);
