@@ -174,30 +174,16 @@ class DatabaseAdapter:
 
     @contextlib.contextmanager
     def search_connection(self):
-        begin = 'START TRANSACTION WITH CONSISTENT SNAPSHOT'
         try:
             conn = self.idle_readers.get_nowait()
         except queue.Empty:
             conn = None
+        if conn is None or not conn.open:
+            conn = self.open_connection()
         try:
-            if conn is not None and conn.open:
-                try:
-                    self.sql(conn, begin)
-                except pymysql.OperationalError as error:
-                    # An idle connection may have expired. Only retry before
-                    # the first read, while the request has observed no data.
-                    if error.args[0] not in (2006, 2013):
-                        raise
-                    if conn.open:
-                        conn.close()
-                    conn = None
-            if conn is None or not conn.open:
-                conn = self.open_connection()
-                self.sql(conn, begin)
             yield conn
-            conn.rollback()
         except BaseException:
-            if conn is not None and conn.open:
+            if conn.open:
                 conn.close()
             raise
         try:
@@ -322,6 +308,24 @@ class DatabaseAdapter:
             ORDER BY {sort}'''
         return statement, args
 
+    @staticmethod
+    def fetch_search_rows(conn, statement, args):
+        with conn.cursor(pymysql.cursors.Cursor) as cursor:
+            cursor.execute(statement, args)
+            return cursor.fetchall()
+
+    def live_search_rows(self, statement, args):
+        # One read-only SELECT covers every route, rank and legality check.
+        # Autocommit gives that statement one consistent snapshot. A failed
+        # buffered read has neither changed the database nor returned a result.
+        for attempt in range(2):
+            try:
+                with self.search_connection() as conn:
+                    return self.fetch_search_rows(conn, statement, args)
+            except pymysql.OperationalError as error:
+                if attempt or error.args[0] not in (2006, 2013):
+                    raise
+
     def search(self, body, identity):
         statement, args = self.search_sql(body, identity)
         checkpoint = body.get('checkpoint_token')
@@ -333,14 +337,19 @@ class DatabaseAdapter:
             with saved['lock']:
                 if saved.get('closed') or time.monotonic() > saved['deadline']:
                     raise AdapterError('checkpoint expired')
-                rows = self.sql(saved['conn'], statement, args)
+                rows = self.fetch_search_rows(saved['conn'], statement, args)
             snapshot_id = checkpoint
         else:
-            with self.search_connection() as conn:
-                rows = self.sql(conn, statement, args)
-                snapshot_id = self.epoch + ':' + uuid.uuid4().hex
-        violations = sum(row['legal'] != 1 for row in rows)
-        candidates = [{k: r[k] for k in ('tenant_id','doc_id','content_version')} for r in rows]
+            rows = self.live_search_rows(statement, args)
+            snapshot_id = self.epoch + ':' + uuid.uuid4().hex
+        candidates, hits = [], []
+        violations = 0
+        for tenant_id, doc_id, version, score, legal, is_hit in rows:
+            candidate = dict(tenant_id=tenant_id, doc_id=doc_id, content_version=version)
+            candidates.append(candidate)
+            if is_hit:
+                hits.append(dict(candidate, fusion_score=float(score)))
+            violations += legal != 1
         record = dict(query_id=body.get('query_id'), identity=identity, snapshot_id=snapshot_id,
                       scenario=self.scenario, round=self.round, violations=violations, candidates=candidates)
         payload = encoded(record).encode('utf-8')
@@ -355,8 +364,7 @@ class DatabaseAdapter:
         if violations:
             raise AdapterError('snapshot authorization/version audit failed', 500)
         return dict(query_id=body.get('query_id'), snapshot_id=snapshot_id, model_version=self.version,
-                    hits=[{k: (float(r[k]) if k == 'fusion_score' else r[k]) for k in ('tenant_id','doc_id','content_version','fusion_score')} for r in rows if r['is_hit']],
-                    candidates=candidates, rerank_inputs=[])
+                    hits=hits, candidates=candidates, rerank_inputs=[])
 
     def tasks(self, conn, keys=None):
         statement = """SELECT COUNT(*) AS backlog,
