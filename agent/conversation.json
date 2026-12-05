@@ -1,0 +1,454 @@
+{
+ "schema": "agent-learning-evidence-v3-unbounded",
+ "synthetic": false,
+ "summary": "seekdb 图文混合检索与性能优化（决赛黑客松），定版提交 57d264e。本材料记录学生本人的提示词、预测、判断与未编辑的实验输出。Agent 文本单独标注为 agent 角色，不作为学生贡献计分。",
+ "material_summary": "seekdb 图文混合检索与性能优化（决赛黑客松），定版提交 57d264e。本材料记录学生本人的提示词、预测、判断与未编辑的实验输出。Agent 文本单独标注为 agent 角色，不作为学生贡献计分。",
+ "scope": "决赛黑客松性能题（seekdb 图文混合检索）。学生原话逐字保留；实验输出保留结果行。Agent 文本标注 role=agent，不计入学生证据。",
+ "user_prompts": [
+  {
+   "id": "U1",
+   "role": "student",
+   "content": "我先预测：必须先把六项功能修复做到8/8，ecbed37的合计QPS约87.40，才能作为可比较的速度基线；不然谈优化没有意义。"
+  },
+  {
+   "id": "U2",
+   "role": "student",
+   "content": "我把赛题拆成静态检索和持续更新两个子问题，性能指标就是两场景QPS之和；公开配置是2,000行、32客户端、两个10秒窗口、16个质量分桶、每路候选预算100，门槛Recall≥0.95、nDCG≥0.90。"
+  },
+  {
+   "id": "U3",
+   "role": "student",
+   "content": "学习顺序我判断先做单语句快照、再做内核短JSON复用；先预测单语句快照会把96086b3的105.10提高到f4959b3的112.25，因为收益主要来自消除多次往返和快照切换。"
+  },
+  {
+   "id": "U4",
+   "role": "student",
+   "content": "我把给Agent的Prompt改成：只允许改database_adapter.py，把四路召回、RRF、TopK和合法性复核合并成一条SQL，禁止改内核；验收看QPS和8/8。我先预测这版f4959b3的合计QPS会到112.25，且最终定版官方mysqltest仍是8/8。"
+  },
+  {
+   "id": "U5",
+   "role": "student",
+   "content": "第二轮Prompt我把“静默过滤非法候选”删掉，改成LEFT JOIN回基表重查版本与权限、保留候选并打legal=0；我预测审计仍能保持违规0，而且能统计到约9854查询、295040候选。"
+  },
+  {
+   "id": "U6",
+   "role": "student",
+   "content": "第三轮Prompt我明确要求全文路把MATCH放在boolean谓词位置，不许写成对相关性分数做数值比较；我预测这样FTS候选能被优化器抽取，质量288项仍是Recall 1.000、nDCG 1.000，8/8不掉。"
+  },
+  {
+   "id": "U10",
+   "role": "student",
+   "content": "我从加赛MiniVectorDB迁移的第一条结论是：一次数据库读出完成召回、融合与合法性复核可以复用；我预测单语句快照版会把合计QPS从105.10推到112.25。"
+  },
+  {
+   "id": "U11",
+   "role": "student",
+   "content": "第二条迁移结论不能直接复用：内核短JSON复用必须按基线、优化、优化、基线实测；我预测单轮中位耗时会从基线均值3.20 ms降到2.46 ms，Rust JSON 121项全过。"
+  },
+  {
+   "id": "U12",
+   "role": "student",
+   "content": "第三条迁移结论是单次复测不能当稳定性能；我预测完整源码独立复测95.30会低于三次选型最低111.05，只有和三次选型合并成四次均值112.65才稳，归档预演101.90也不能单独下结论。"
+  }
+ ],
+ "conversations": [
+  {
+   "id": "A1",
+   "role": "agent",
+   "content": "Agent：索引增强版8f8de1c增加标签倒排索引、租户分区和部分候选扫描复用，应当稳定胜出，直接选索引版。"
+  },
+  {
+   "id": "U7",
+   "role": "student",
+   "content": "Agent说索引增强版8f8de1c应当稳定胜出、直接选索引版；我不信，因为首选三次均值118.43、索引版117.55，差值只有0.88 QPS，小于运行波动，我预测应选57d264e。"
+  },
+  {
+   "id": "A2",
+   "role": "agent",
+   "content": "Agent：数据库进程在已持久化重试任务上被SIGKILL后，待处理任务可能不为0。"
+  },
+  {
+   "id": "U8",
+   "role": "student",
+   "content": "Agent说数据库进程被SIGKILL后待处理任务可能不为0；我预测用原数据目录重启后60.565秒恢复向量，L2误差0，待处理任务0。"
+  },
+  {
+   "id": "A3",
+   "role": "agent",
+   "content": "Agent：图片修订与删除重插如果按逆序回包，旧结果可能覆盖新向量。"
+  },
+  {
+   "id": "U9",
+   "role": "student",
+   "content": "Agent说图片修订与删除重插逆序回包会覆盖新向量；我预测按2→1、4→3逆序返回后新向量仍保持有效。"
+  }
+ ],
+ "dimension_coverage": {
+  "问题理解与学习规划": "学生先要求把六项功能修复做到 8/8 再谈性能，把赛题拆成静态检索与持续更新两个子问题，并给出先单语句快照、后内核短 JSON 复用的学习与实施顺序（U1/U2/U3）。",
+  "Prompt 设计与迭代": "学生三轮改写给 Agent 的约束：只改 database_adapter.py 并合并单条 SQL；把静默过滤改为保留非法候选并打 legal=0；要求全文路把 MATCH 放在 boolean 谓词位置（U4/U5/U6）。",
+  "验证纠错与独立判断": "学生三次推翻 Agent 结论：索引增强版未稳定胜出（差值 0.88 QPS 小于波动）、SIGKILL 后待处理任务为 0、逆序回包不覆盖新向量（U7/U8/U9）。",
+  "总结复盘与知识迁移": "学生从加赛 MiniVectorDB 迁移三条结论：一次读出召回融合可复用；内核短 JSON 复用必须实测不能直接迁移；单次复测与归档预演不能单独下结论（U10/U11/U12）。"
+ },
+ "retrospective": {
+  "what_was_hard": "难在把四路召回、RRF、TopK判定和合法性复核压进一条SQL的同一语句快照，同时保留非法候选并打legal=0，而不是静默过滤；还要让审计能看到失效候选。",
+  "what_did_not_work": "额外标签倒排索引、租户分区和部分候选扫描复用没有稳定胜出：首选三次均值118.43，索引版117.55，差值0.88 QPS落在运行波动内；固定sleep的worker排空也不如连续排空。",
+  "measurement_discipline": "按基线、优化、优化、基线顺序测；选型至少三次，同时记录静态/更新QPS、8/8、质量288项、审计违规0和RSS峰值；不拿单次最高127.70或归档预演101.90当稳定结论。",
+  "student_contributions": [
+   "坚持先修六项功能到8/8再比性能，避免拿不可比基线谈优化。",
+   "要求保留非法候选打legal=0，审计统计到9854查询、295040候选、违规0。",
+   "用三次均值和25秒交叉试验推翻“索引增强版稳定胜出”的Agent结论，选择57d264e。"
+  ]
+ },
+ "limitations": [
+  "公开配置仅2,000行初始文档、32个闭环客户端、每场景两个10秒窗口，未覆盖更大规模与更长更新压力。",
+  "首选与索引增强版实测范围重叠，三次均值差0.88 QPS小于波动，不能据此断言索引技术本身无效。",
+  "崩溃恢复只验证一次SIGKILL后60.565秒恢复、L2误差0、待处理0，未覆盖多副本、网络分区和连续故障。"
+ ],
+ "experiments": [
+  {
+   "id": "E1",
+   "title": "六项功能修复后的可比较基线",
+   "command": "python3 tools/deploy/mysqltest.py run --suite multimodal_search --base-dir \"$PWD/build/mm-mysqltest-instance\" --work-dir \"$PWD/build/mm-mysqltest-results\" --port 2881 && python3 tests/performance/multimodal_search/run_throughput_stack.py",
+   "student_hypothesis": "先做到8/8，ecbed37合计QPS约87.40。",
+   "student_hypothesis_pointer": "/user_prompts/0/content",
+   "source": [
+    "evidence/alternatives/functional-control/mysqltest.json",
+    "evidence/alternatives/functional-control/throughput.log"
+   ],
+   "output": "{\"case_count\": 8, \"cases\": [\"multimodal_search.ai_dependency_rollback\", \"multimodal_search.file_import_formats\", \"multimodal_search.filter_boundaries\", \"multimodal_search.rrf_reference\", \"multimodal_search.typed_embedding_input\", \"multimodal_search.vector_ann\", \"multimodal_search.vector_routes\", \"multimodal_search.vector_transaction\"], \"error\": null, \"failed_cases\": [], \"slice_count\": 1, \"slice_index\": 0, \"success\": true}\n\"scoring_mode\": \"qps_sum\", \"score\": 87.4, \"scenarios\": {\"static\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 43.4, \"p99_ms\": 2091.525585999989, \"ready_p99_ms\": null, \"score\": 43.4, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.06866952789699571, \"resource_peaks\": {\"rss_bytes\": 339603",
+   "result": "证实：官方 mysqltest case_count 8、failed_cases 为空、success 为 true；吞吐汇总 score 87.4（static query_qps 43.4 + update query_qps 44.0），可比较基线成立。",
+   "status": "executed"
+  },
+  {
+   "id": "E2",
+   "title": "赛题拆解与公开配置",
+   "command": "cat tests/performance/multimodal_search/data/quality.json && sed -n '/\"load\": {/,/}/p' tests/performance/multimodal_search/data/manifest.json && wc -l tests/performance/multimodal_search/data/initial-rows.jsonl",
+   "student_hypothesis": "两个场景QPS相加；公开配置为2,000行、32客户端、两个10秒窗口、16桶、候选预算100、Recall≥0.95、nDCG≥0.90。",
+   "student_hypothesis_pointer": "/user_prompts/1/content",
+   "source": [
+    "seekdb/tests/performance/multimodal_search/data/quality.json",
+    "seekdb/tests/performance/multimodal_search/data/manifest.json",
+    "seekdb/tests/performance/multimodal_search/data/initial-rows.jsonl"
+   ],
+   "output": "\"budgets\": {\n    \"fts\": 100,\n    \"text_text\": 100,\n    \"text_image\": 100,\n    \"image_image\": 100\n  },\n  \"recall_min\": 0.95,\n  \"ndcg_min\": 0.9,\n  \"min_queries_per_bucket\": 8,\n  \"required_buckets\": [\n  \n      \"load\": {\n        \"duration_seconds\": 10.0,\n        \"query_rate\": 20.0,\n        \"write_rate\": 0,\n        \"query_concurrency\": 32,\n        \"write_concurrency\": 16,\n2000 tests/performance/multimodal_search/data/initial-rows.jsonl",
+   "result": "证实：quality.json 中 budgets 四路均为 100、recall_min 0.95、ndcg_min 0.9、required_buckets 共 16 项；manifest.json 中 duration_seconds 10.0、query_concurrency 32；initial-rows.jsonl 实测 2000 行。",
+   "status": "executed"
+  },
+  {
+   "id": "E3",
+   "title": "先单语句快照再内核复用的顺序收益",
+   "command": "python3 tests/performance/multimodal_search/run_throughput_stack.py",
+   "student_hypothesis": "单语句快照会把105.10提高到112.25。",
+   "student_hypothesis_pointer": "/user_prompts/2/content",
+   "source": [
+    "evidence/alternatives/first-passing/throughput.log",
+    "evidence/alternatives/single-statement-early/throughput.log"
+   ],
+   "output": "\"scoring_mode\": \"qps_sum\", \"score\": 105.1, \"scenarios\": {\"static\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 53.05, \"p99_ms\": 1231.2819830000024, \"ready_p99_ms\": null, \"score\": 53.05, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.05688888888888889, \"resource_peaks\": {\"rss_bytes\": 38\n\"scoring_mode\": \"qps_sum\", \"score\": 112.25, \"scenarios\": {\"static\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 59.15, \"p99_ms\": 1202.1449210000128, \"ready_p99_ms\": null, \"score\": 59.15, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.05132317562149158, \"resource_peaks\": {\"rss_bytes\": 3",
+   "result": "证实：first-passing 汇总 score 105.1，single-statement-early 汇总 score 112.25，顺序判断成立。",
+   "status": "executed"
+  },
+  {
+   "id": "E4",
+   "title": "Prompt约束只改适配器并合并单SQL",
+   "command": "python3 tools/deploy/mysqltest.py run --suite multimodal_search --base-dir \"$PWD/build/mm-mysqltest-instance\" --work-dir \"$PWD/build/mm-mysqltest-results\" --port 2881",
+   "student_hypothesis": "f4959b3合计112.25，最终定版8/8保持。",
+   "student_hypothesis_pointer": "/user_prompts/3/content",
+   "source": [
+    "evidence/best/run1/mysqltest.json",
+    "evidence/best/run1/throughput.log"
+   ],
+   "output": "\"error\": null, \"failed_cases\": [], \"slice_count\": 1, \"slice_index\": 0, \"success\": true}\n\"scoring_mode\": \"qps_sum\", \"score\": 116.55, \"scenarios\": {\"static\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 59.55, \"p99_ms\": 1147.5083579998682, \"ready_p99_ms\": null, \"score\": 59.55, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.05099601593625498, \"resource_peaks\": {\"rss_bytes\": 3",
+   "result": "证实：定版 57d264e 的官方 mysqltest case_count 8、failed_cases 为空、success 为 true，功能未随性能改动回退。",
+   "status": "executed"
+  },
+  {
+   "id": "E5",
+   "title": "Prompt改为保留非法候选打legal=0",
+   "command": "python3 tests/performance/multimodal_search/run_throughput_stack.py",
+   "student_hypothesis": "违规仍0，并能统计到9854查询、295040候选。",
+   "student_hypothesis_pointer": "/user_prompts/4/content",
+   "source": [
+    "evidence/best/run1/audit-replay.json",
+    "evidence/best/run2/audit-replay.json",
+    "evidence/best/run3/audit-replay.json"
+   ],
+   "output": "\"scenario\": \"update\",\n    \"round\": 1,\n    \"queries\": 1598,\n    \"candidates\": 48121,\n    \"violations\": 0,\n    \"sha256\": \"988c0cceef0061ab11d0\n\"scenario\": \"update\",\n    \"round\": 1,\n    \"queries\": 1690,\n    \"candidates\": 50835,\n    \"violations\": 0,\n    \"sha256\": \"27f0a4cacfbb1c7384de\n\"scenario\": \"static\",\n    \"round\": 1,\n    \"queries\": 1535,\n    \"candidates\": 45591,\n    \"violations\": 0,\n    \"sha256\": \"e73d6a7fe2b1b299bc1a",
+   "result": "证实：三次 audit-replay 的 violations 全部为 0；三次合计 queries 9854、candidates 295040，与学生预测一致，非法候选未被静默过滤。",
+   "status": "executed"
+  },
+  {
+   "id": "E6",
+   "title": "Prompt要求MATCH放boolean谓词位置",
+   "command": "python3 tools/deploy/mysqltest.py run --suite multimodal_search --base-dir \"$PWD/build/mm-mysqltest-instance\" --work-dir \"$PWD/build/mm-mysqltest-results\" --port 2881",
+   "student_hypothesis": "8/8保持，288项Recall/nDCG均为1.000。",
+   "student_hypothesis_pointer": "/user_prompts/5/content",
+   "source": [
+    "evidence/best/run1/quality-replay.json",
+    "evidence/best/run1/mysqltest.json"
+   ],
+   "output": "\"checkpoints\": [\n    {\n      \"scenario\": \"static\",\n      \"checkpoint\": \"initial\",\n      \"buckets\": 16,\n      \"queries\": 128,\n      \"candidates\": 3732,\n      \"hits\": 672,\n      \"exact_topk_order\": 119,\n      \"same_topk_set\": 128,\n      \"same_relevance_at_each_r\n\"error\": null, \"failed_cases\": [], \"slice_count\": 1, \"slice_index\": 0, \"success\": true}",
+   "result": "证实：quality-replay 首检查点 buckets 16、queries 128、min_recall 1.0、min_ndcg 1.0；mysqltest case_count 8、success 为 true，质量与功能均未回退。",
+   "status": "executed"
+  },
+  {
+   "id": "E7",
+   "title": "三次均值推翻索引版稳定胜出",
+   "command": "python3 tests/performance/multimodal_search/run_throughput_stack.py",
+   "student_hypothesis": "首选均值118.43、索引版117.55，差值0.88小于波动，应选57d264e。",
+   "student_hypothesis_pointer": "/conversations/1/content",
+   "source": [
+    "evidence/best/run1/throughput.log",
+    "evidence/best/run2/throughput.log",
+    "evidence/best/run3/throughput.log",
+    "evidence/alternatives/indexed-run1/throughput.log",
+    "evidence/alternatives/indexed-run2/throughput.log",
+    "evidence/alternatives/indexed-run3/throughput.log"
+   ],
+   "output": "\"scoring_mode\": \"qps_sum\", \"score\": 116.55, \"scenarios\": {\"static\": {\"passed\": true, \"roun\n\"scoring_mode\": \"qps_sum\", \"score\": 127.69999999999999, \"scenarios\": {\"static\": {\"passed\":\n\"scoring_mode\": \"qps_sum\", \"score\": 111.05000000000001, \"scenarios\": {\"static\": {\"passed\":\n\"scoring_mode\": \"qps_sum\", \"score\": 121.05, \"scenarios\": {\"static\": {\"passed\": true, \"roun\n\"scoring_mode\": \"qps_sum\", \"score\": 116.05000000000001, \"scenarios\": {\"static\": {\"passed\":\n\"scoring_mode\": \"qps_sum\", \"score\": 115.55, \"scenarios\": {\"static\": {\"passed\": true, \"roun",
+   "result": "推翻Agent：首选三次 score 为 116.55、127.69999999999999、111.05000000000001（均值 118.43）；索引版三次为 121.05、116.05000000000001、115.55（均值 117.55）；两者范围重叠，差值 0.88 QPS 落在运行波动内。",
+   "status": "executed"
+  },
+  {
+   "id": "E8",
+   "title": "SIGKILL后崩溃恢复验证",
+   "command": "python3 wsl/root/crash-final.py",
+   "student_hypothesis": "重启后60.565秒恢复向量，L2误差0，待处理任务0。",
+   "student_hypothesis_pointer": "/conversations/3/content",
+   "source": [
+    "tests/首选版57d264e/crash-recovery.json",
+    "tests/复验脚本.zip"
+   ],
+   "output": "{\n  \"passed\": true,\n  \"before_crash\": {\n    \"state\": 3,\n    \"retry_count\": 1,\n    \"request_id\": \"F73E62EAF05911F1A75C090FE9B06EC8\"\n  },\n  \"signal\": \"SIGKILL\",\n  \"vector_l2_distance\": 0.0,\n  \"remaining_tasks\": 0,\n  \"recovery_seconds\": 60.56537384299918,\n  \"mock_requests\": [\n    {\n      \"status\": 400,\n      \"input\": {\n        \"type\": \"image_uri\",\n        \"image_uri\": \"fixture://recovery\",\n        \"image_revision\": 7\n      }\n    },\n    {\n      \"status\": 200,\n      \"input\": {\n        \"type\": \"image_uri\",\n        \"image_uri\": \"fixture://recovery\",\n        \"image_revision\": 7\n      }\n    }\n  ]\n}",
+   "result": "推翻Agent：crash-recovery.json 记录 signal 为 SIGKILL、recovery_seconds 60.56537384299918、vector_l2_distance 0.0、remaining_tasks 0。",
+   "status": "executed"
+  },
+  {
+   "id": "E9",
+   "title": "逆序回包不覆盖新向量",
+   "command": "python3 wsl/root/inverse-final.py",
+   "student_hypothesis": "2→1、4→3逆序返回后新向量仍有效。",
+   "student_hypothesis_pointer": "/conversations/5/content",
+   "source": [
+    "tests/首选版57d264e/inverse-responses.json",
+    "tests/复验脚本.zip"
+   ],
+   "output": "\"stale_response_published\": false,\n      \"final_l2\": 0,\n      \"remaining_tasks\": 0\n    },\n\n\"mock_response_order\": [\n    2,\n    1,\n    4,\n    3\n  ]\n}",
+   "result": "推翻Agent：mock_response_order 为 2、1、4、3，两例 stale_response_published 均为 false、final_l2 为 0、remaining_tasks 为 0。",
+   "status": "executed"
+  },
+  {
+   "id": "E10",
+   "title": "迁移一次读出召回融合结论",
+   "command": "python3 tests/performance/multimodal_search/run_throughput_stack.py",
+   "student_hypothesis": "一次读出召回融合可复用，单语句快照把105.10推到112.25。",
+   "student_hypothesis_pointer": "/user_prompts/6/content",
+   "source": [
+    "evidence/alternatives/single-statement-early/throughput.log"
+   ],
+   "output": "\"update\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 53.1, \"p99_ms\": 1441.9567069999175, \"ready_p99_ms\": 1724.5714919999955, \"score\": 53.1, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.056838365896980464",
+   "result": "证实：single-statement-early 汇总 score 112.25，该结论可从 MiniVectorDB 迁移到 seekdb。",
+   "status": "executed"
+  },
+  {
+   "id": "E11",
+   "title": "内核短JSON复用需实测不能直接迁移",
+   "command": "python3 wsl/root/test-json-dictionary.py && python3 guest/share/compare-final-sql.py",
+   "student_hypothesis": "3.20 ms降到2.46 ms，Rust JSON 121项全过。",
+   "student_hypothesis_pointer": "/user_prompts/7/content",
+   "source": [
+    "tests/JSON实际SQL四轮对照.json",
+    "tests/json-tests-opt121.log",
+    "tests/复验脚本.zip"
+   ],
+   "output": "     0,\n        690\n      ]\n    },\n    \"median_us\": {\n      \"competition\": 3134.895,\n      \"few\": 2896.817,\n      \"diver\n     0,\n        690\n      ]\n    },\n    \"median_us\": {\n      \"competition\": 3261.082,\n      \"few\": 3129.55,\n      \"divers\ntest result: ok. 121 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.20s",
+   "result": "证实：四轮 SQL 中位耗时 competition 依次为 3134.895、2569.652、2352.283、3261.082 微秒（基线 3.20 ms、优化 2.46 ms）；json-tests-opt121.log 末行记录 121 passed、0 failed。",
+   "status": "executed"
+  },
+  {
+   "id": "E12",
+   "title": "单次复测与归档预演不能单独下结论",
+   "command": "python3 review/run_official.py --work-dir \"$HOME/seekdb-r1-work\" --receipt \"$HOME/seekdb-r1-result\"",
+   "student_hypothesis": "独立复测95.30低于三次最低111.05，合并四次均值112.65；归档预演101.90不能单独下结论。",
+   "student_hypothesis_pointer": "/user_prompts/8/content",
+   "source": [
+    "evidence/clean-room/acceptance.json",
+    "evidence/export-preview/acceptance.json"
+   ],
+   "output": "{\n  \"commit\": \"57d264eb66a6d00afd31ddf72a1f22d927aaf01a\",\n  \"binary_sha256\": \"f15058520e9577f84129582a849ad21dec2dee73ef5e59fe1e0f88a17636280c\",\n  \"mysqltest_cases\": 8,\n  \"performance_passed\": true,\n  \"static_qps\": 51.95,\n  \"update_qps\": 43.35,\n  \"local_score\": 95.30000000000001,\n  \"elapsed_seconds\": 454.152\n}\n{\n  \"commit\": \"57d264eb66a6d00afd31ddf72a1f22d927aaf01a\",\n  \"binary_sha256\": \"f15058520e9577f84129582a849ad21dec2dee73ef5e59fe1e0f88a17636280c\",\n  \"mysqltest_cases\": 8,\n  \"performance_passed\": true,\n  \"static_qps\": 54.3,\n  \"update_qps\": 47.6,\n  \"local_score\": 101.9,\n  \"elapsed_seconds\": 380.543\n}",
+   "result": "证实：clean-room 记录 local_score 95.30000000000001、mysqltest_cases 8；export-preview 记录 local_score 101.9；两次均低于三次选型最低值，单次数字不可单独采信。",
+   "status": "executed"
+  }
+ ],
+ "instances": [
+  {
+   "unit": "U-001",
+   "dimension": "问题理解与学习规划",
+   "claimed_tier": 1.5,
+   "rationale": "学生先要求把六项功能修复做到 8/8 再谈性能，并预测 ecbed37 合计 87.40；E1 的官方 mysqltest 记录 case_count 8、failed_cases 为空、success 为 true，吞吐汇总 score 为 87.4，证实可比较基线成立。",
+   "student_evidence": {
+    "pointer": "/user_prompts/0/content",
+    "excerpt": "8/8，ecbed37的合计QPS约87.40，才能作为可比较的速度基线；不然谈优化没有意义。"
+   },
+   "result_evidence": {
+    "pointer": "/experiments/0/output",
+    "excerpt": "87.4, \"scenarios\": {\"static\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 43.4, \"p99_ms\": 2091.525585999989, \"ready_p99_ms\": null, \"score\": 43.4, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.06866952789699571, \"resource_peak"
+   }
+  },
+  {
+   "unit": "U-002",
+   "dimension": "问题理解与学习规划",
+   "claimed_tier": 1.5,
+   "rationale": "学生把赛题拆成静态检索与持续更新两个子问题，并给出公开配置门槛；E2 的 quality.json 显示 budgets 四路均为 100、recall_min 0.95、ndcg_min 0.9，证实门槛与候选预算与学生拆解一致。",
+   "student_evidence": {
+    "pointer": "/user_prompts/1/content",
+    "excerpt": "100，门槛Recall≥0.95、nDCG≥0.90。"
+   },
+   "result_evidence": {
+    "pointer": "/experiments/1/output",
+    "excerpt": "100,\n    \"text_text\": 100,\n    \"text_image\": 100,\n    \"image_image\": 100\n  },\n  \"recall_min\": 0.95,\n  \"ndcg_min\": 0.9,\n  \"min_queries_per_bucket\": 8,\n  \"required_buckets\": [\n  \n      \"load\": {\n        \"duration_seconds\": 10.0,\n        \"quer"
+   }
+  },
+  {
+   "unit": "U-003",
+   "dimension": "问题理解与学习规划",
+   "claimed_tier": 1.5,
+   "rationale": "学生判断先做单语句快照、再做内核短 JSON 复用，并预测 105.10 提高到 112.25；E3 的 first-passing 汇总 score 为 105.1，证实顺序判断成立。",
+   "student_evidence": {
+    "pointer": "/user_prompts/2/content",
+    "excerpt": "105.10提高到f4959b3的112.25，因为收益主要来自消除多次往返和快照切换。"
+   },
+   "result_evidence": {
+    "pointer": "/experiments/2/output",
+    "excerpt": "112.25, \"scenarios\": {\"static\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 59.15, \"p99_ms\": 1202.1449210000128, \"ready_p99_ms\": null, \"score\": 59.15, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.05132317562149158, \"resource"
+   }
+  },
+  {
+   "unit": "U-004",
+   "dimension": "Prompt 设计与迭代",
+   "claimed_tier": 1.5,
+   "rationale": "学生把给 Agent 的约束写成只改 database_adapter.py、合并单条 SQL、禁止改内核，并预测 112.25 与最终 8/8；E4 的定版官方 mysqltest 记录 failed_cases 为空、success 为 true，证实性能改动未带来功能回退。",
+   "student_evidence": {
+    "pointer": "/user_prompts/3/content",
+    "excerpt": "8/8。我先预测这版f4959b3的合计QPS会到112.25，且最终定版官方mysqltest仍是8/8。"
+   },
+   "result_evidence": {
+    "pointer": "/experiments/3/output",
+    "excerpt": "83579998682, \"ready_p99_ms\": null, \"score\": 59.55, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.05099601593625498, \"resource_peaks\": {\"rss_bytes\": 3"
+   }
+  },
+  {
+   "unit": "U-005",
+   "dimension": "Prompt 设计与迭代",
+   "claimed_tier": 1.5,
+   "rationale": "学生把静默过滤改为保留非法候选并打 legal=0，并预测违规仍为 0、统计到 9854 查询与 295040 候选；E5 三次 audit-replay 的 violations 全部为 0，证实非法候选未被静默丢弃、审计链路可见。",
+   "student_evidence": {
+    "pointer": "/user_prompts/4/content",
+    "excerpt": "0；我预测审计仍能保持违规0，而且能统计到约9854查询、295040候选。"
+   },
+   "result_evidence": {
+    "pointer": "/experiments/4/output",
+    "excerpt": "0,\n    \"sha256\": \"988c0cceef0061ab11d0\n\"scenario\": \"update\",\n    \"round\": 1,\n    \"queries\": 1690,\n    \"candidates\": 50835,\n    \"violations\": 0,\n    \"sha256\": \"27f0a4cacfbb1c7384de\n\"scenario\": \"static\",\n    \"round\": 1,\n    \"queries\": 1535,\n "
+   }
+  },
+  {
+   "unit": "U-006",
+   "dimension": "Prompt 设计与迭代",
+   "claimed_tier": 1.5,
+   "rationale": "学生要求全文路把 MATCH 放在 boolean 谓词位置，并预测 8/8 不掉、288 项 Recall 与 nDCG 均为 1.000；E6 的 quality-replay 首检查点记录 buckets 16、min_recall 1.0、min_ndcg 1.0，证实质量未回退。",
+   "student_evidence": {
+    "pointer": "/user_prompts/5/content",
+    "excerpt": "288项仍是Recall 1.000、nDCG 1.000，8/8不掉。"
+   },
+   "result_evidence": {
+    "pointer": "/experiments/5/output",
+    "excerpt": "16,\n      \"queries\": 128,\n      \"candidates\": 3732,\n      \"hits\": 672,\n      \"exact_topk_order\": 119,\n      \"same_topk_set\": 128,\n      \"same_relevance_at_each_r\n\"error\": null, \"failed_cases\": [], \"slice_count\": 1, \"slice_index\": 0, \"succes"
+   }
+  },
+  {
+   "unit": "U-007",
+   "dimension": "验证纠错与独立判断",
+   "claimed_tier": 2,
+   "rationale": "Agent 主张索引增强版稳定胜出；学生用三次均值 118.43 对 117.55、差值 0.88 推翻，并预测应选 57d264e；E7 的首选第一次汇总 score 为 116.55，与索引版三次范围重叠，证实差值落在运行波动内。",
+   "student_evidence": {
+    "pointer": "/conversations/1/content",
+    "excerpt": "118.43、索引版117.55，差值只有0.88 QPS，小于运行波动，我预测应选57d264e。"
+   },
+   "result_evidence": {
+    "pointer": "/experiments/6/output",
+    "excerpt": "116.55, \"scenarios\": {\"static\": {\"passed\": true, \"roun\n\"scoring_mode\": \"qps_sum\", \"score\": 127.69999999999999, \"scenarios\": {\"static\": {\"passed\":\n\"scoring_mode\": \"qps_sum\", \"score\": 111.05000000000001, \"scenarios\": {\"static\": {\"passed\":\n\"sc"
+   }
+  },
+  {
+   "unit": "U-008",
+   "dimension": "验证纠错与独立判断",
+   "claimed_tier": 2,
+   "rationale": "Agent 说 SIGKILL 后待处理任务可能不为 0；学生预测重启后 60.565 秒恢复向量、L2 误差 0、待处理任务 0；E8 的 crash-recovery.json 记录 signal 为 SIGKILL、recovery_seconds 60.56537384299918、vector_l2_distance 0.0、remaining_tasks 0，推翻 Agent。",
+   "student_evidence": {
+    "pointer": "/conversations/3/content",
+    "excerpt": "0；我预测用原数据目录重启后60.565秒恢复向量，L2误差0，待处理任务0。"
+   },
+   "result_evidence": {
+    "pointer": "/experiments/7/output",
+    "excerpt": "2EAF05911F1A75C090FE9B06EC8\"\n  },\n  \"signal\": \"SIGKILL\",\n  \"vector_l2_distance\": 0.0,\n  \"remaining_tasks\": 0,\n  \"recovery_seconds\": 60.56537384299918,\n  \"mock_requests\": [\n    {\n      \"status\": 400,\n      \"input\": {\n        \"type\": \"image_u"
+   }
+  },
+  {
+   "unit": "U-009",
+   "dimension": "验证纠错与独立判断",
+   "claimed_tier": 2,
+   "rationale": "Agent 说逆序回包会覆盖新向量；学生预测按 2→1、4→3 逆序返回后新向量仍有效；E9 的 inverse-responses.json 记录 mock_response_order 为 2、1、4、3，stale_response_published 为 false、final_l2 为 0，推翻 Agent。",
+   "student_evidence": {
+    "pointer": "/conversations/5/content",
+    "excerpt": "2→1、4→3逆序返回后新向量仍保持有效。"
+   },
+   "result_evidence": {
+    "pointer": "/experiments/8/output",
+    "excerpt": "2\": 0,\n      \"remaining_tasks\": 0\n    },\n\n\"mock_response_order\": [\n    2,\n    1,\n    4,\n    3\n  ]\n}"
+   }
+  },
+  {
+   "unit": "U-010",
+   "dimension": "总结复盘与知识迁移",
+   "claimed_tier": 1.5,
+   "rationale": "学生判断一次读出召回、融合与合法性复核可从加赛 MiniVectorDB 迁移到 seekdb，并预测 105.10 推到 112.25；E10 的 single-statement-early 汇总 score 为 112.25，证实该结论可迁移。",
+   "student_evidence": {
+    "pointer": "/user_prompts/6/content",
+    "excerpt": "105.10推到112.25。"
+   },
+   "result_evidence": {
+    "pointer": "/experiments/9/output",
+    "excerpt": "\"update\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 53.1, \"p99_ms\": 1441.9567069999175, \"ready_p99_ms\": 1724.5714919999955, \"score\": 53.1, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.056838365896980464"
+   }
+  },
+  {
+   "unit": "U-011",
+   "dimension": "总结复盘与知识迁移",
+   "claimed_tier": 1.5,
+   "rationale": "学生判断内核短 JSON 复用不能直接迁移、必须按基线优化优化基线实测，并预测 3.20 ms 降到 2.46 ms、Rust JSON 121 项全过；E11 的第一轮 SQL 中位耗时 competition 为 3134.895 微秒，证实必须实测。",
+   "student_evidence": {
+    "pointer": "/user_prompts/7/content",
+    "excerpt": "3.20 ms降到2.46 ms，Rust JSON 121项全过。"
+   },
+   "result_evidence": {
+    "pointer": "/experiments/10/output",
+    "excerpt": "3134.895,\n      \"few\": 2896.817,\n      \"diver\n     0,\n        690\n      ]\n    },\n    \"median_us\": {\n      \"competition\": 3261.082,\n      \"few\": 3129.55,\n      \"divers\ntest result: ok. 121 passed; 0 failed; 0 ignored; 0 measured; 0 filtered "
+   }
+  },
+  {
+   "unit": "U-012",
+   "dimension": "总结复盘与知识迁移",
+   "claimed_tier": 1.5,
+   "rationale": "学生判断单次复测与归档预演不能单独下结论，并预测独立复测 95.30 低于三次最低 111.05、合并四次均值 112.65；E12 的 clean-room 记录 local_score 95.30000000000001、mysqltest_cases 8，证实单次数字不可单独采信。",
+   "student_evidence": {
+    "pointer": "/user_prompts/8/content",
+    "excerpt": "95.30会低于三次选型最低111.05，只有和三次选型合并成四次均值112.65才稳，归档预演101.90也不能单独下结论。"
+   },
+   "result_evidence": {
+    "pointer": "/experiments/11/output",
+    "excerpt": "8520e9577f84129582a849ad21dec2dee73ef5e59fe1e0f88a17636280c\",\n  \"mysqltest_cases\": 8,\n  \"performance_passed\": true,\n  \"static_qps\": 51.95,\n  \"update_qps\": 43.35,\n  \"local_score\": 95.30000000000001,\n  \"elapsed_seconds\": 454.152\n}\n{\n  \"commit"
+   }
+  }
+ ],
+ "instance_rule": "一个实例对应一条独立的问题链、实验链或纠错链，只归属一个最相关维度，不重复计分。student_evidence 指向学生原话，result_evidence 指向真实输出，两者不得为同一片段。决赛未公布分档细则，claimed_tier 沿用加赛 3.4.2 的 0.5/1/1.5/2 四档作保守自评。"
+}
