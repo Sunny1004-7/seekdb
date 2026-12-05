@@ -18,11 +18,81 @@
 #include "sql/engine/expr/ob_expr_vector.h"
 #include "sql/engine/expr/ob_array_expr_utils.h"
 #include "data_plane/vector/ob_vector_norm.h"
+#include "common/udt/ob_array_fixed_size.h"
+#include "common/udt/ob_vector_type.h"
+#include "sql/code_generator/ob_static_engine_expr_cg.h"
+#include "sql/session/ob_sql_session_info.h"
+#include "sql/engine/ob_exec_context.h"
 
 namespace oceanbase
 {
 namespace sql
 {
+
+namespace
+{
+// This expression-private plan field contains only the two resolved type IDs
+// and their layouts. No operand bytes or schema pointers enter the plan cache.
+uint64_t dense_layout_key(const ObExpr &expr)
+{
+  return 0xf324000000000000ULL
+         | (static_cast<uint64_t>(expr.args_[0]->obj_meta_.get_subschema_id()) << 24)
+         | (static_cast<uint64_t>(expr.args_[1]->obj_meta_.get_subschema_id()) << 8);
+}
+
+void mark_dense_inputs(ObExprCGCtx &cg, ObExpr &expr)
+{
+  if (cg.session_ == nullptr || cg.session_->get_cur_exec_ctx() == nullptr
+      || expr.arg_cnt_ < 2 || expr.args_ == nullptr) {
+    return;
+  }
+  uint64_t flags = 0;
+  for (int i = 0; i < 2; ++i) {
+    const ObExpr *arg = expr.args_[i];
+    ObSubSchemaValue meta;
+    if (arg == nullptr || !arg->obj_meta_.is_collection_sql_type()
+        || OB_SUCCESS != cg.session_->get_cur_exec_ctx()->get_sqludt_meta_by_subschema_id(
+               arg->obj_meta_.get_subschema_id(), meta)
+        || meta.type_ != ObSubSchemaType::OB_SUBSCHEMA_COLLECTION_TYPE || meta.value_ == nullptr) {
+      return;
+    }
+    const auto *type = reinterpret_cast<const ObSqlCollectionInfo *>(meta.value_)->collection_meta_;
+    if (type == nullptr || (type->type_id_ != ObNestedType::OB_VECTOR_TYPE &&
+                            type->type_id_ != ObNestedType::OB_ARRAY_TYPE)) {
+      return;
+    }
+    const auto *element = static_cast<const ObCollectionArrayType *>(type)->element_type_;
+    if (element == nullptr || element->type_id_ != ObNestedType::OB_BASIC_TYPE ||
+        static_cast<const ObCollectionBasicType *>(element)->basic_meta_.get_obj_type() != ObFloatType) {
+      return;
+    }
+    if (type->type_id_ == ObNestedType::OB_ARRAY_TYPE) {
+      flags |= 1ULL << i;
+    }
+  }
+  expr.extra_ = dense_layout_key(expr) | flags;
+}
+
+// Use the same LOB reader and virtual init as the factory-backed path. The
+// read-only views borrow data for this invocation, including out-row reads.
+int read_float_input(const ObExpr &arg, ObEvalCtx &ctx, ObIAllocator &alloc,
+                     ObIArrayType &view, bool &any_null)
+{
+  int ret = OB_SUCCESS;
+  ObDatum *datum = nullptr;
+  if (OB_FAIL(arg.eval(ctx, datum))) {
+  } else if (datum->is_null()) {
+    any_null = true;
+  } else {
+    ObString data = datum->get_string();
+    if (OB_FAIL(ObTextStringHelper::read_real_string_data(ctx.exec_ctx_, &alloc,
+                 ObLongTextType, CS_TYPE_BINARY, true, data))) {
+    } else if (OB_FAIL(view.init(data))) {
+    }
+  }
+  return ret;
+}
+} // namespace
 
 ObExprVectorDistance::SparseVectorDisFunc::FuncPtrType ObExprVectorDistance::SparseVectorDisFunc::spiv_distance_funcs[] = 
 {
@@ -105,6 +175,7 @@ int ObExprVectorDistance::cg_expr(ObExprCGCtx &expr_cg_ctx, const ObRawExpr &raw
                                   ObExpr &rt_expr) const
 {
   int ret = OB_SUCCESS;
+  mark_dense_inputs(expr_cg_ctx, rt_expr);
   rt_expr.eval_func_ = ObExprVectorDistance::calc_distance;
   return ret;
 }
@@ -132,21 +203,36 @@ int ObExprVectorDistance::calc_distance(const ObExpr &expr, ObEvalCtx &ctx, ObDa
   int ret = OB_SUCCESS;
   ObEvalCtx::TempAllocGuard tmp_alloc_g(ctx);
   common::ObArenaAllocator &tmp_allocator = tmp_alloc_g.get_allocator();
-  ObIArrayType *arr_l = NULL;
-  ObIArrayType *arr_r = NULL;
+  const bool dense = expr.args_[0]->obj_meta_.is_collection_sql_type() &&
+                     expr.args_[1]->obj_meta_.is_collection_sql_type() &&
+                     (expr.extra_ & ~3ULL) == dense_layout_key(expr);
+  ObVectorF32Data vectors[2];
+  ObArrayFixedSize<float> arrays[2];
+  ObIArrayType *operands[2] = {nullptr, nullptr};
   bool contain_null = false;
   double distance = 0.0;
   if (dis_type < ObVecDisType::COSINE || dis_type >= ObVecDisType::MAX_TYPE) {
     ret = OB_ERR_UNEXPECTED;
-  } else if (OB_FAIL(ObArrayExprUtils::get_type_vector(*(expr.args_[0]), ctx, tmp_allocator, arr_l, contain_null))) {
-  } else if (OB_FAIL(ObArrayExprUtils::get_type_vector(*(expr.args_[1]), ctx, tmp_allocator, arr_r, contain_null))) {
+  }
+  for (int i = 0; OB_SUCC(ret) && i < 2; ++i) {
+    if (dense) {
+      operands[i] = (expr.extra_ & (1ULL << i)) ? static_cast<ObIArrayType *>(&arrays[i])
+                                                  : static_cast<ObIArrayType *>(&vectors[i]);
+      ret = read_float_input(*expr.args_[i], ctx, tmp_allocator, *operands[i], contain_null);
+    } else {
+      ret = ObArrayExprUtils::get_type_vector(*expr.args_[i], ctx, tmp_allocator, operands[i], contain_null);
+    }
+  }
+  ObIArrayType *arr_l = operands[0];
+  ObIArrayType *arr_r = operands[1];
+  if (OB_FAIL(ret)) {
   } else if (contain_null) {
     res_datum.set_null();
   } else if (OB_ISNULL(arr_l) || OB_ISNULL(arr_r)) {
     ret = OB_ERR_UNEXPECTED;
-  } else if ((arr_l->get_array_type()->is_sparse_vector_type() && !arr_r->get_array_type()->is_sparse_vector_type()) 
-             || (!arr_l->get_array_type()->is_sparse_vector_type() && arr_r->get_array_type()->is_sparse_vector_type())) {
-  } else if (arr_l->get_array_type()->is_sparse_vector_type() && arr_r->get_array_type()->is_sparse_vector_type()) {
+  } else if (!dense && ((arr_l->get_array_type()->is_sparse_vector_type() && !arr_r->get_array_type()->is_sparse_vector_type()) 
+             || (!arr_l->get_array_type()->is_sparse_vector_type() && arr_r->get_array_type()->is_sparse_vector_type()))) {
+  } else if (!dense && arr_l->get_array_type()->is_sparse_vector_type() && arr_r->get_array_type()->is_sparse_vector_type()) {
     const ObMapType *spv_l = dynamic_cast<const ObMapType *>(arr_l);
     const ObMapType *spv_r = dynamic_cast<const ObMapType *>(arr_r);
     if (OB_ISNULL(spv_l) || OB_ISNULL(spv_r)) {
@@ -190,6 +276,7 @@ int ObExprVectorL1Distance::cg_expr(ObExprCGCtx &expr_cg_ctx, const ObRawExpr &r
                                     ObExpr &rt_expr) const
 {
     int ret = OB_SUCCESS;  
+    mark_dense_inputs(expr_cg_ctx, rt_expr);
     rt_expr.eval_func_ = ObExprVectorL1Distance::calc_l1_distance;
     return ret;
 }
@@ -206,6 +293,7 @@ int ObExprVectorL2Distance::cg_expr(ObExprCGCtx &expr_cg_ctx, const ObRawExpr &r
                                     ObExpr &rt_expr) const
 {
     int ret = OB_SUCCESS;  
+    mark_dense_inputs(expr_cg_ctx, rt_expr);
     rt_expr.eval_func_ = ObExprVectorL2Distance::calc_l2_distance;
     return ret;
 }
@@ -222,6 +310,7 @@ int ObExprVectorL2Squared::cg_expr(ObExprCGCtx &expr_cg_ctx, const ObRawExpr &ra
                                     ObExpr &rt_expr) const
 {
     int ret = OB_SUCCESS;  
+    mark_dense_inputs(expr_cg_ctx, rt_expr);
     rt_expr.eval_func_ = ObExprVectorL2Squared::calc_l2_squared;
     return ret;
 }
@@ -238,6 +327,7 @@ int ObExprVectorCosineDistance::cg_expr(ObExprCGCtx &expr_cg_ctx, const ObRawExp
                                     ObExpr &rt_expr) const
 {
     int ret = OB_SUCCESS;  
+    mark_dense_inputs(expr_cg_ctx, rt_expr);
     rt_expr.eval_func_ = ObExprVectorCosineDistance::calc_cosine_distance;
     return ret;
 }
@@ -254,6 +344,7 @@ int ObExprVectorIPDistance::cg_expr(ObExprCGCtx &expr_cg_ctx, const ObRawExpr &r
                                     ObExpr &rt_expr) const
 {
     int ret = OB_SUCCESS;  
+    mark_dense_inputs(expr_cg_ctx, rt_expr);
     rt_expr.eval_func_ = ObExprVectorIPDistance::calc_inner_product;
     return ret;
 }
@@ -270,6 +361,7 @@ int ObExprVectorNegativeIPDistance::cg_expr(ObExprCGCtx &expr_cg_ctx, const ObRa
                                     ObExpr &rt_expr) const
 {
     int ret = OB_SUCCESS;  
+    mark_dense_inputs(expr_cg_ctx, rt_expr);
     rt_expr.eval_func_ = ObExprVectorNegativeIPDistance::calc_negative_inner_product;
     return ret;
 }
