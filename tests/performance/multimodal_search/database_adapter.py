@@ -174,34 +174,41 @@ class DatabaseAdapter:
 
     @contextlib.contextmanager
     def search_connection(self):
+        begin = 'START TRANSACTION WITH CONSISTENT SNAPSHOT'
         try:
-            conn, last_use = self.idle_readers.get_nowait()
+            conn = self.idle_readers.get_nowait()
         except queue.Empty:
-            conn = self.open_connection()
-        else:
-            if time.monotonic() - last_use > 5:
+            conn = None
+        try:
+            if conn is not None and conn.open:
                 try:
-                    conn.ping(reconnect=False)
-                except pymysql.MySQLError:
+                    self.sql(conn, begin)
+                except pymysql.OperationalError as error:
+                    # An idle connection may have expired. Only retry before
+                    # the first read, while the request has observed no data.
+                    if error.args[0] not in (2006, 2013):
+                        raise
                     if conn.open:
                         conn.close()
-                    conn = self.open_connection()
-        try:
+                    conn = None
+            if conn is None or not conn.open:
+                conn = self.open_connection()
+                self.sql(conn, begin)
             yield conn
             conn.rollback()
         except BaseException:
-            if conn.open:
+            if conn is not None and conn.open:
                 conn.close()
             raise
         try:
-            self.idle_readers.put_nowait((conn, time.monotonic()))
+            self.idle_readers.put_nowait(conn)
         except queue.Full:
             conn.close()
 
     def close_idle_readers(self):
         while True:
             try:
-                conn, _ = self.idle_readers.get_nowait()
+                conn = self.idle_readers.get_nowait()
             except queue.Empty:
                 return
             if conn.open:
@@ -330,7 +337,6 @@ class DatabaseAdapter:
             snapshot_id = checkpoint
         else:
             with self.search_connection() as conn:
-                self.sql(conn, 'START TRANSACTION WITH CONSISTENT SNAPSHOT')
                 rows = self.sql(conn, statement, args)
                 snapshot_id = self.epoch + ':' + uuid.uuid4().hex
         violations = sum(row['legal'] != 1 for row in rows)
