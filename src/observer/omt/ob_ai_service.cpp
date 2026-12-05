@@ -43,7 +43,7 @@ namespace
 {
 
 static const int64_t AI_WORKER_RECOVERY_SCAN_US = 60 * 1000 * 1000;
-static const int64_t AI_WORKER_BUSY_US = 10 * 1000;
+static const int64_t AI_WORKER_ERROR_BACKOFF_US = 10 * 1000;
 static const int64_t AI_WORKER_LEASE_SECONDS = 300;
 static const int64_t AI_WORKER_MIN_THREAD_COUNT = 1;
 static const int64_t AI_WORKER_MAX_THREAD_COUNT = 64;
@@ -293,9 +293,6 @@ int find_ai_task_candidate(observer::ObInnerSQLConnection &conn,
         found = wait_us <= 0;
         LOG_DEBUG("AI worker inspected task candidate", K(table_id),
                   K(request_hex), K(wait_us), K(found), K(next_wait_us));
-        if (found) {
-          LOG_INFO("AI worker found task candidate", K(table_id), K(request_hex));
-        }
       }
     }
   }
@@ -957,7 +954,7 @@ int process_one_ai_task(bool &did_work,
   }
   if (OB_SUCC(ret) && claimed && !stale) {
     did_work = true;
-    LOG_INFO("AI worker claimed task group",
+    LOG_DEBUG("AI worker claimed task group",
              K(table_id), K(request_hex), K(lease_hex));
     if (OB_FAIL(fetch_claimed_ai_tasks(
             *conn, *base_schema, table_id, request_hex, lease_hex,
@@ -1152,10 +1149,10 @@ void ObAiService::run1()
     if (OB_SUCCESS != ret) {
       LOG_WARN("AI worker round failed", K(ret));
     }
-    if (did_work) {
-      ob_usleep(AI_WORKER_BUSY_US);
-    } else {
+    if (!did_work) {
       wait_for_work_(std::min(next_wait_us, AI_WORKER_RECOVERY_SCAN_US));
+    } else if (OB_SUCCESS != ret) {
+      ob_usleep(AI_WORKER_ERROR_BACKOFF_US);
     }
   }
 }
