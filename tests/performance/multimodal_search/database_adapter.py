@@ -13,7 +13,10 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
+import socket
+import sys
 import threading
 import time
 import uuid
@@ -112,6 +115,7 @@ class DatabaseAdapter:
             self.verify_listener()
         self.write_lock = threading.RLock()
         self.snapshot_lock = threading.Lock()
+        self.idle_readers = queue.LifoQueue(maxsize=32)
         self.audit_lock = threading.Lock()
         self.lifecycle = threading.Condition()
         self.active = 0
@@ -142,8 +146,7 @@ class DatabaseAdapter:
             raise AdapterError('registered file changed', 400)
         return path
 
-    @contextlib.contextmanager
-    def connection(self, database=True):
+    def open_connection(self, database=True):
         options = dict(self.dsn)
         if not database:
             options.pop('database')
@@ -154,9 +157,55 @@ class DatabaseAdapter:
             self.sql(conn, 'SET SESSION ob_query_timeout=30000000')
             self.sql(conn, 'SET SESSION ob_trx_timeout=1800000000')
             self.sql(conn, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+        except BaseException:
+            if conn.open:
+                conn.close()
+            raise
+        return conn
+
+    @contextlib.contextmanager
+    def connection(self, database=True):
+        conn = self.open_connection(database)
+        try:
             yield conn
         finally:
+            if conn.open:
+                conn.close()
+
+    @contextlib.contextmanager
+    def search_connection(self):
+        try:
+            conn, last_use = self.idle_readers.get_nowait()
+        except queue.Empty:
+            conn = self.open_connection()
+        else:
+            if time.monotonic() - last_use > 5:
+                try:
+                    conn.ping(reconnect=False)
+                except pymysql.MySQLError:
+                    if conn.open:
+                        conn.close()
+                    conn = self.open_connection()
+        try:
+            yield conn
+            conn.rollback()
+        except BaseException:
+            if conn.open:
+                conn.close()
+            raise
+        try:
+            self.idle_readers.put_nowait((conn, time.monotonic()))
+        except queue.Full:
             conn.close()
+
+    def close_idle_readers(self):
+        while True:
+            try:
+                conn, _ = self.idle_readers.get_nowait()
+            except queue.Empty:
+                return
+            if conn.open:
+                conn.close()
 
     @staticmethod
     def sql(conn, statement, args=()):
@@ -241,13 +290,29 @@ class DatabaseAdapter:
                 order = 'distance,doc_id'
             ctes.append(f'route_{i} AS ({query})')
             union.append(f'SELECT tenant_id,doc_id,content_version,{weight:e}/(60+ROW_NUMBER() OVER(ORDER BY {order})) AS contribution FROM route_{i}')
-        ctes.append('ranks AS (' + ' UNION ALL '.join(union) + ')')
-        ctes.append('fused AS (SELECT tenant_id,doc_id,content_version,SUM(contribution) AS fusion_score FROM ranks GROUP BY tenant_id,doc_id,content_version)')
+        # A single route reads distinct primary keys. Its RRF scores strictly
+        # decrease with rank while the smallest score is a normal double.
+        # Subnormal weights retain the general score/doc_id tie handling.
+        if len(routes) == 1 and float(f'{weight:e}') / (60 + budget) >= sys.float_info.min:
+            ctes.append(f'fused AS (SELECT tenant_id,doc_id,content_version,ROW_NUMBER() OVER(ORDER BY {order}) AS route_rank FROM route_0)')
+            score = f'{weight:e}/(60+f.route_rank)'
+            rank = 'f.route_rank'
+            sort = 'f.route_rank'
+        else:
+            ctes.append('ranks AS (' + ' UNION ALL '.join(union) + ')')
+            ctes.append('fused AS (SELECT tenant_id,doc_id,content_version,SUM(contribution) AS fusion_score FROM ranks GROUP BY tenant_id,doc_id,content_version)')
+            score = 'f.fusion_score'
+            sort = 'f.fusion_score DESC,f.doc_id'
+            rank = f'ROW_NUMBER() OVER(ORDER BY {sort})'
         # Legality is independently rechecked against the same database snapshot.
         # Preserve bad rows for detection rather than silently filtering them out.
-        ctes.append(f'checked AS (SELECT f.*,IF(d.doc_id IS NOT NULL AND d.content_version=f.content_version AND ({pred}),1,0) AS legal FROM fused f LEFT JOIN docs d ON d.tenant_id=f.tenant_id AND d.doc_id=f.doc_id)')
         args.extend(filter_args)
-        statement = 'WITH ' + ','.join(ctes) + f' SELECT *,ROW_NUMBER() OVER(ORDER BY fusion_score DESC,doc_id)<= {top_k} AS is_hit FROM checked ORDER BY fusion_score DESC,doc_id'
+        statement = 'WITH ' + ','.join(ctes) + f'''
+            SELECT f.tenant_id,f.doc_id,f.content_version,{score} AS fusion_score,
+                   IF(d.doc_id IS NOT NULL AND d.content_version=f.content_version AND ({pred}),1,0) AS legal,
+                   {rank} <= {top_k} AS is_hit
+            FROM fused f LEFT JOIN docs d ON d.tenant_id=f.tenant_id AND d.doc_id=f.doc_id
+            ORDER BY {sort}'''
         return statement, args
 
     def search(self, body, identity):
@@ -264,27 +329,28 @@ class DatabaseAdapter:
                 rows = self.sql(saved['conn'], statement, args)
             snapshot_id = checkpoint
         else:
-            with self.connection() as conn:
-                self.snapshot(conn)
+            with self.search_connection() as conn:
+                self.sql(conn, 'START TRANSACTION WITH CONSISTENT SNAPSHOT')
                 rows = self.sql(conn, statement, args)
                 snapshot_id = self.epoch + ':' + uuid.uuid4().hex
-                conn.rollback()
         violations = sum(row['legal'] != 1 for row in rows)
+        candidates = [{k: r[k] for k in ('tenant_id','doc_id','content_version')} for r in rows]
+        record = dict(query_id=body.get('query_id'), identity=identity, snapshot_id=snapshot_id,
+                      scenario=self.scenario, round=self.round, violations=violations, candidates=candidates)
+        payload = encoded(record).encode('utf-8')
         with self.audit_lock:
+            chain = hashlib.sha256(self.audit_chain.encode('ascii') + payload).hexdigest()
+            # Append the final field to the same JSON object that was hashed.
+            with (self.evidence / (self.epoch + '-audit.jsonl')).open('ab') as stream:
+                stream.write(payload[:-1] + b',"chain":"' + chain.encode('ascii') + b'"}\n')
+            self.audit_chain = chain
             self.audit_queries += 1
             self.audit_violations += violations
-            record = dict(query_id=body.get('query_id'), identity=identity, snapshot_id=snapshot_id,
-                          scenario=self.scenario, round=self.round, violations=violations,
-                          candidates=[{k: r[k] for k in ('tenant_id','doc_id','content_version')} for r in rows])
-            self.audit_chain = hashlib.sha256((self.audit_chain + encoded(record)).encode()).hexdigest()
-            record['chain'] = self.audit_chain
-            with (self.evidence / (self.epoch + '-audit.jsonl')).open('a') as stream:
-                stream.write(encoded(record) + '\n')
         if violations:
             raise AdapterError('snapshot authorization/version audit failed', 500)
         return dict(query_id=body.get('query_id'), snapshot_id=snapshot_id, model_version=self.version,
                     hits=[{k: (float(r[k]) if k == 'fusion_score' else r[k]) for k in ('tenant_id','doc_id','content_version','fusion_score')} for r in rows if r['is_hit']],
-                    candidates=[{k:r[k] for k in ('tenant_id','doc_id','content_version')} for r in rows], rerank_inputs=[])
+                    candidates=candidates, rerank_inputs=[])
 
     def tasks(self, conn, keys=None):
         statement = """SELECT COUNT(*) AS backlog,
@@ -611,6 +677,7 @@ class DatabaseAdapter:
         began = time.monotonic()
         self.usable = False
         self.close_snapshots()
+        self.close_idle_readers()
         self.epoch = uuid.uuid4().hex
         self.scenario, self.round = body['scenario'], body['round']
         self.schema()
@@ -1031,8 +1098,11 @@ def main():
     print('Database adapter preflight PASSED',flush=True)
     if args.check:
         adapter.close_snapshots()
+        adapter.close_idle_readers()
         return
     class Server(ThreadingHTTPServer):
+        request_queue_size = socket.SOMAXCONN
+
         def service_actions(self):
             adapter.reap_snapshots()
 
@@ -1043,6 +1113,7 @@ def main():
     finally:
         server.server_close()
         adapter.close_snapshots()
+        adapter.close_idle_readers()
 
 
 if __name__=='__main__':
