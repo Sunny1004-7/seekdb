@@ -39,11 +39,70 @@ using QueryOwner = std::optional<rust::Box<JsonQuery>>;
 struct ContainsCandidateCtx : ObExprOperatorCtx
 {
   static constexpr int32_t MAX_BYTES = 256;
+  struct TargetEntry
+  {
+    static constexpr int32_t MAX_BYTES = 128;
+    char bytes_[MAX_BYTES];
+    int32_t length_ = -1;
+    QueryOwner parsed_;
+  };
+  TargetEntry targets_[4];
+  unsigned next_target_ = 0;
   char bytes_[MAX_BYTES];
   int32_t length_ = -1;
   uint32_t depth_limit_ = 0;
   QueryOwner parsed_;
 };
+
+int get_contains_target(const ObExpr &expr, ObEvalCtx &ctx, MultimodeAlloctor &allocator,
+                        QueryOwner &local, const JsonQuery *&target, bool &is_null)
+{
+  int ret = OB_SUCCESS;
+  const ObExpr &arg = *expr.args_[0];
+  ObDatum *datum = nullptr;
+  ContainsCandidateCtx *cache = nullptr;
+  ObString bytes;
+  if (expr.arg_cnt_ == 2 && expr.expr_ctx_id_ != ObExpr::INVALID_EXP_CTX_ID
+      && arg.datum_meta_.type_ == ObJsonType) {
+    if (OB_FAIL(arg.eval(ctx, datum))) {
+    } else if (datum->is_null()) {
+      is_null = true;
+    } else if (datum->len_ > 0 && datum->len_ <= ContainsCandidateCtx::TargetEntry::MAX_BYTES
+               && (!arg.obj_meta_.has_lob_header()
+                   || (datum->len_ >= sizeof(ObLobCommon) && !datum->get_lob_data().is_mem_loc_
+                       && datum->get_lob_data().in_row_))) {
+      // Only complete inline documents have self-contained keys. An external
+      // or delta LOB can keep its locator while the visible contents change.
+      bytes = datum->get_string();
+      cache = static_cast<ContainsCandidateCtx *>(ctx.exec_ctx_.get_expr_op_ctx(expr.expr_ctx_id_));
+      if (cache == nullptr) {
+        ret = ctx.exec_ctx_.create_expr_op_ctx(expr.expr_ctx_id_, cache);
+      }
+    }
+  }
+  if (OB_SUCC(ret) && cache != nullptr) {
+    for (auto &entry : cache->targets_) {
+      if (entry.length_ == bytes.length()
+          && std::memcmp(entry.bytes_, bytes.ptr(), bytes.length()) == 0) {
+        target = &**entry.parsed_;
+        break;
+      }
+    }
+  }
+  if (OB_SUCC(ret) && !is_null && target == nullptr) {
+    if (OB_FAIL(get_native_json_query(expr, ctx, allocator, 0, local, is_null))) {
+    } else if (!is_null && cache != nullptr) {
+      auto &entry = cache->targets_[cache->next_target_++ % 4];
+      std::memcpy(entry.bytes_, bytes.ptr(), bytes.length());
+      entry.length_ = bytes.length();
+      entry.parsed_ = std::move(local);
+      target = &**entry.parsed_;
+    } else if (!is_null) {
+      target = &**local;
+    }
+  }
+  return ret;
+}
 
 int get_contains_candidate(const ObExpr &expr, ObEvalCtx &ctx, MultimodeAlloctor &allocator,
                            QueryOwner &local, const JsonQuery *&candidate, bool &is_null)
@@ -133,11 +192,12 @@ int ObExprJsonContains::eval_json_contains(const ObExpr &expr, ObEvalCtx &ctx, O
   bool is_null_result = false;
   ObEvalCtx::TempAllocGuard tmp_alloc_g(ctx);
   MultimodeAlloctor temp_allocator(tmp_alloc_g.get_allocator());
-  QueryOwner json_target;
+  QueryOwner local_target;
+  const JsonQuery *json_target = nullptr;
   QueryOwner local_candidate;
   const JsonQuery *json_candidate = nullptr;
-  if (OB_FAIL(get_native_json_query(
-          expr, ctx, temp_allocator, 0, json_target, is_null_result))) {
+  if (OB_FAIL(get_contains_target(
+          expr, ctx, temp_allocator, local_target, json_target, is_null_result))) {
   } else if (!ObJsonExprHelper::is_convertible_to_json(expr.args_[1]->datum_meta_.type_)) {
     ret = OB_ERR_INVALID_TYPE_FOR_JSON;
     LOG_USER_ERROR(OB_ERR_INVALID_TYPE_FOR_JSON, 2, N_JSON_CONTAINS);
@@ -162,11 +222,11 @@ int ObExprJsonContains::eval_json_contains(const ObExpr &expr, ObEvalCtx &ctx, O
       } else if (OB_FAIL(find_and_add_native_path_cache(
                      path_cache, json_path, path_val, 2, false))) {
       } else {
-        comparison = (*json_target)->contains_at_path(*json_candidate, *json_path);
+        comparison = json_target->contains_at_path(*json_candidate, *json_path);
       }
     }
   } else if (!is_null_result && OB_SUCC(ret)) {
-    comparison = (*json_target)->contains(*json_candidate);
+    comparison = json_target->contains(*json_candidate);
   }
 
   if (OB_FAIL(ret)) {
