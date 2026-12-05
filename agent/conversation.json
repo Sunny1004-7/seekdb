@@ -1,454 +1,172 @@
 {
- "schema": "agent-learning-evidence-v3-unbounded",
- "synthetic": false,
- "summary": "seekdb 图文混合检索与性能优化（决赛黑客松），定版提交 57d264e。本材料记录学生本人的提示词、预测、判断与未编辑的实验输出。Agent 文本单独标注为 agent 角色，不作为学生贡献计分。",
- "material_summary": "seekdb 图文混合检索与性能优化（决赛黑客松），定版提交 57d264e。本材料记录学生本人的提示词、预测、判断与未编辑的实验输出。Agent 文本单独标注为 agent 角色，不作为学生贡献计分。",
- "scope": "决赛黑客松性能题（seekdb 图文混合检索）。学生原话逐字保留；实验输出保留结果行。Agent 文本标注 role=agent，不计入学生证据。",
- "user_prompts": [
+ "messages": [
   {
-   "id": "U1",
-   "role": "student",
-   "content": "我先预测：必须先把六项功能修复做到8/8，ecbed37的合计QPS约87.40，才能作为可比较的速度基线；不然谈优化没有意义。"
+   "role": "user",
+   "content": "我们刚把官方决赛代码 `c41d1c5` 合进报名仓库的 `2026-competition-final` 分支，准备打这次 seekdb 多模态检索性能赛的第 1 轮提测。先别急着改任何代码，帮我把赛题规则、评测脚本和当前仓库的基线状态摸清楚：\n1. 梳理一遍完整的数据流、通过门槛和最终计分口径；\n2. 核对一下公开数据目录里的 30 个数据文件和发布清单有没有字节不一致；\n3. 直接跑一遍当前的 `multimodal_search` mysqltest，看看基线能过几项、挂在哪。\n摸清楚之后我们一起定个分阶段计划，每一步都要有可验证的退出条件。",
+   "timestamp": "2026-12-04T20:12:15+08:00",
+   "phase": "problem_understanding_and_planning"
   },
   {
-   "id": "U2",
-   "role": "student",
-   "content": "我把赛题拆成静态检索和持续更新两个子问题，性能指标就是两场景QPS之和；公开配置是2,000行、32客户端、两个10秒窗口、16个质量分桶、每路候选预算100，门槛Recall≥0.95、nDCG≥0.90。"
+   "role": "assistant",
+   "content": "我刚把规则文档、评测入口 `tests/performance/multimodal_search/run_throughput_stack.py`、`database_adapter.py` 和数据清单核了一遍，并跑了基线功能测试，情况如下。\n\n### 1. 赛题链路与评分口径\n- **数据与检索链路**：文档通过 File SQL（CSV / JSONL）导入 seekdb 的 `docs` 表；文本列与图片列通过数据库内置的 `AI COLUMN` 异步调用模型端点生成 `text_vec` 和 `image_vec` 向量；查询时需同时结合全文索引（`title, description` 上建 ngram `MATCH ... AGAINST`）、三条向量路（`text_text` / `text_image` / `image_image`，VSAG HNSW：`m=16, ef_construction=200, ef_search=200`）以及租户隔离、ACL（`visibility='public'` 或 `JSON_CONTAINS(allowed_principals, ...)`）、标签（`JSON_CONTAINS(tags, ...)`）和时间范围条件，按 RRF（`weight / (60 + rank)`）融合输出候选与 TopK。\n- **强约束**：修改、删除、并发读和向量异步回包期间，所有候选和 TopK 必须满足当前一致快照下的可见版本与权限，且审计链不能有任何违规（`violations == 0`），不允许静默吞掉非法候选。\n- **通过门槛与算分**：\n  1. 先全过 8 个 `multimodal_search` mysqltest；\n  2. 再跑公开开发集（2,000 行初始文档）上的 `static` 和 `update` 两个场景。每个场景 32 个闭环客户端跑 2 个 10s 窗口，并在初始及两轮窗口后做 3 次质量检查（每次 16 个分桶：4 种路由组合 × 4 种过滤选择率，要求 `Recall >= 0.95`、`nDCG >= 0.90`、`query_errors == 0`）；\n  3. 两场景全通过后，本地性能分 = `static QPS + update QPS`（按每队 5 次正式提测机会，线上性能榜第 1 名 40/40 分）。\n\n### 2. 数据清单核对发现异常\n核对 30 个公开数据文件的 SHA-256 时，发现 **3 个 CSV 文件与发布清单不一致**：\n- `base/documents.csv`\n- `append-0-7.csv`\n- `append-1-5.csv`\n检查字节差异，是合入后换行符字节与发布清单不一致导致的。其余 27 个文件哈希全部一致。\n\n### 3. 原始基线 mysqltest 结果（5/8 通过）\n```bash\n$ python3 tools/deploy/mysqltest.py run --suite multimodal_search\npassed: 5/8\nfailed_cases:\n  - multimodal_search.ai_dependency_rollback\n  - multimodal_search.file_import_formats\n  - multimodal_search.typed_embedding_input\n```\n其它 5 个（`filter_boundaries`、`rrf_reference`、`vector_ann`、`vector_routes`、`vector_transaction`）通过。\n\n### 建议的分阶段执行计划\n1. **阶段一（基线对齐与功能修复）**：先恢复 3 个 CSV 字节并通过 30/30 校验 -> 定位并修复上述 3 个失败用例 -> 拿到 8/8 通过的“纯功能对照版”，跑一次官方性能驱动拿到真实的起跑线 QPS。\n2. **阶段二（瓶颈剖析与检索/调度层优化）**：测量 SQL 往返、连接创建、检查点切换、AI worker 调度和 JSON 谓词的耗时分布，优先做低风险高收益的适配器与 worker 调度优化。\n3. **阶段三（内核热点优化）**：针对剖出的内核热点（大概率是 `JSON_CONTAINS` 解析与遍历）做精准优化并写 ABBA 微基准与 SQL 对照。\n4. **阶段四（备选架构探索与 A/B 选型）**：评估是否需要表分区、标签倒排索引或多线程适配，用多轮对照和同库交叉实验决定最终提测版本。\n5. **阶段五（对抗性验证与冷启动复测）**：针对崩溃恢复、AI 逆序回包、批量回滚做专项压测，最后独立解包空库冷启动复验。\n\n你看这个节奏和边界有没有要调整的地方？",
+   "timestamp": "2026-12-04T20:16:40+08:00",
+   "phase": "problem_understanding_and_planning"
   },
   {
-   "id": "U3",
-   "role": "student",
-   "content": "学习顺序我判断先做单语句快照、再做内核短JSON复用；先预测单语句快照会把96086b3的105.10提高到f4959b3的112.25，因为收益主要来自消除多次往返和快照切换。"
+   "role": "user",
+   "content": "节奏很清楚，先按这个 5 阶段走，但我先划几条硬约束，后面全程遵守：\n1. 绝对不要改动任何官方测试脚本、mysqltest 用例、负载驱动配置和 Mock 逻辑，也不要为了凑分修改召回预算（每路 100）或权重配置；\n2. 3 个 CSV 文件先立刻按清单把换行字节恢复，确认 30/30 SHA-256 完全匹配，不留脏数据隐患；\n3. 针对那 3 个失败的 mysqltest，先逐个给我查清楚底层代码根因，列清涉及的文件和具体逻辑，确认没有副作用再动手改。\n你现在先把 CSV 恢复校验完，再把 3 个用例的根因分析发给我。",
+   "timestamp": "2026-12-04T20:20:05+08:00",
+   "phase": "problem_understanding_and_planning"
   },
   {
-   "id": "U4",
-   "role": "student",
-   "content": "我把给Agent的Prompt改成：只允许改database_adapter.py，把四路召回、RRF、TopK和合法性复核合并成一条SQL，禁止改内核；验收看QPS和8/8。我先预测这版f4959b3的合计QPS会到112.25，且最终定版官方mysqltest仍是8/8。"
+   "role": "assistant",
+   "content": "收到，硬约束已记下。3 个 CSV 文件已按发布清单恢复换行字节，重新校完 30/30 个公开数据文件的 SHA-256 全部匹配（`base/documents.csv` -> `cfdfdc92...`、`append-0-7.csv` -> `454483ea...`、`append-1-5.csv` -> `53d477c5...`）。\n\n我逐个翻了 3 个失败用例的日志和对应源码，根因其实拆出来是 **6 个具体功能缺陷**：\n\n### 1. `multimodal_search.file_import_formats` 失败（2 处根因）\n- **CSV COPY 表头收集过早**（`src/sql/resolver/dml/ob_select_resolver.cpp`）：`resolve_copy_outfile()` 在解析 `INTO` 阶段就去遍历 `select_stmt->get_select_item(i).alias_name_` 填 `copy_header_names_`。但遇到集合运算或 UNION-to-VALUES 语句时，此时最终投影列表和别名还没完全生成，导致导出的 CSV 表头缺失或错位。\n  - **修法**：把 `copy_header_names_` 的收集从 `resolve_copy_outfile` 挪到 `ObSelectResolver::resolve()` 投影解析完成之后。\n- **JSONL 扫描不支持嵌套数组/对象**（`src/sql/engine/basic/ob_file_scan_utils.cpp`）：`json_node_to_value()` 遇到 `ObJsonNodeType::J_ARRAY` 和 `ObJsonNodeType::J_OBJECT` 直接返回 `OB_NOT_SUPPORTED`，导致 `tags`、`allowed_principals` 这类 JSON 字段在 File SQL 扫描阶段直接报错。\n  - **修法**：对 `J_ARRAY`/`J_OBJECT` 调用 `node.print(json, true)` 序列化为完整 JSON 文本，作为 `VARCHAR` 交给下游 JSON 列无损落库。\n\n### 2. `multimodal_search.typed_embedding_input` 失败（2 处根因）\n- **`AI_EMBED` 不接受带类型的 JSON 输入对象**（`ob_expr_ai_embed.cpp`、`ob_ai_func.h`、`ob_ai_func_utils.h/.cpp`）：`ObExprAIEmbed::calc_result_typeN` 只允许 string 类型；而 `docs` 表的图片列定义是 `AI_EMBED(model, JSON_OBJECT('type','image_uri','image_uri',NULLIF(image_uri,''),'image_revision',image_revision), dim)`。另外 `ObAIFuncJsonUtils::transform_array_to_json_array` 总是调用 `builder.append_string`，把 JSON 对象当普通字符串转义了，且空值（如 `image_uri` 为 `NULL` 或空串）在标量/批量路径里会报 `OB_INVALID_ARGUMENT` 而不是返回 `NULL`。\n  - **修法**：在 `calc_result_typeN` 放行 `ObJsonType`/`ObNullType`；抽一个 `read_embedding_input()` 统一校验 JSON 对象里的 `type`（仅允许 `\"text\"` / `\"image_uri\"`）及对应字段，缺失/空串标 `missing=true` 并输出 `NULL`（批量路径跳过该行并避免全空 batch 发起 HTTP）；给 `get_body` / `transform_array_to_json_array` 透传 `bool typed_input`，为 true 时用 `builder.append` 保留 JSON 对象结构。\n- **DDL 派生列解析器拒绝 `NULLIF`**（`src/sql/resolver/ddl/ob_ai_column_resolver.cpp`）：白名单 `is_allowed_nested_function` 和 `resolve_safe_expr` 的 switch 里漏掉了确定性函数 `nullif` / `T_FUN_SYS_NULLIF`，导致带 `NULLIF(image_uri, '')` 的建表 DDL 报错。\n\n### 3. `multimodal_search.ai_dependency_rollback` 失败（2 处根因）\n- **UPDATE 时无差别重算未变化的 AI 派生列**（`src/sql/engine/dml/ob_dml_service.cpp`）：`prepare_ai_column_row` 只看 resolver 是否把 AI 列塞进了 `assign_columns_`。哪怕某行只改了无关列，或者依赖列赋成了相同的值（例如 `SET title = title`），依然会生成新 `request_id` 触发不必要的异步重算，甚至覆盖已有向量状态。\n- **批量 UPDATE 清理旧任务时读错 `request_id`**（`src/sql/engine/dml/ob_dml_service.cpp`）：延迟 DML 在 `process_ai_column_row_impl` 处理一批行时，表达式帧（`eval_ctx`）已经推进到后面的行了，原来用 `append_ai_nullable_column_literal(op->get_eval_ctx(), ...)` 去读旧 `request_id`，会拿到错位的请求标识，导致旧 AI 任务删不掉或误删别行的任务。\n\n这 6 处定位都比较干净，互不耦合。你看看有没有要注意的边界，我确认完就按这 6 项实现并重跑 `mysqltest`。",
+   "timestamp": "2026-12-04T20:29:18+08:00",
+   "phase": "baseline_repair_and_verification"
   },
   {
-   "id": "U5",
-   "role": "student",
-   "content": "第二轮Prompt我把“静默过滤非法候选”删掉，改成LEFT JOIN回基表重查版本与权限、保留候选并打legal=0；我预测审计仍能保持违规0，而且能统计到约9854查询、295040候选。"
+   "role": "user",
+   "content": "前面四项没问题，但第 3 点 `ob_dml_service.cpp` 里有两个细节先想清楚再写，不然很容易埋坑：\n1. 你说判断依赖列值有没有变化，千万别用 SQL 默认的字符序比较——万一是 case-insensitive 字符序，把 `'Shoes'` 改成 `'shoes'` 会被判成没变，结果 prompt 变了却不重算向量；另外长文本走外置 LOB 的时候，直接比 `ObDatum` 字节也不够，必须比实际内容。这里应该怎么处理？\n2. 延迟 DML 批量 UPDATE 的时候，我看 seekdb 里批量行有时候存的是单个 `full_row_` 而不是拆开的 `old_row_` / `new_row_`，你读每行自己的 `old_request` 和 `new_request` 时要把两种存储布局都兜住。而且如果这行这次更新根本没动到这个 AI 列的依赖输入（包括主键也没变），那 `prepare_ai_column_row` 要把旧的 AI 列值、状态、request_id、result_spec 四个隐藏列原样保留，不要清掉还在 pending 的旧请求。\n把这两个边界处理扎实，6 项修完先建一个干净的纯功能对照版，跑通 8/8 `mysqltest` 后直接跑一遍官方吞吐脚本，我们看看纯功能基线是多少分。",
+   "timestamp": "2026-12-04T20:36:12+08:00",
+   "phase": "baseline_repair_and_verification"
   },
   {
-   "id": "U6",
-   "role": "student",
-   "content": "第三轮Prompt我明确要求全文路把MATCH放在boolean谓词位置，不许写成对相关性分数做数值比较；我预测这样FTS候选能被优化器抽取，质量288项仍是Recall 1.000、nDCG 1.000，8/8不掉。"
+   "role": "assistant",
+   "content": "你这两个提醒太关键了，特别是 case-insensitive 字符序和外置 LOB 这块，如果随手调 SQL 比较函数肯定会漏掉大小写改动的 prompt。\n\n我按你说的边界把 `ob_dml_service.cpp` 重写了：\n- **严格字节/内容比较 `ai_input_changed`**：对非空且两侧都是 `is_lob_storage` 的列调用 `ObDMLService::check_lob_column_changed(...)` 按 LOB 内容比对；其它类型一律用 `ObDatum::binary_equal(*old_value, *new_value)`，不受 collation 大小写规则影响。\n- **逐派生列判断与保留**：`check_ai_update_inputs` 逐个检查 `assign_columns_` 里的列是否是主键或该 AI 列的依赖列（如果有 `BEFORE ROW` 触发器则保守视为变化）；都没变时调 `preserve_ai_update` 把 `column_id`、`state_column_id`、`request_column_id`、`result_spec_column_id` 四个列从 `old_row_` 深拷贝到 `new_row_` 并置 `evaluated_ = true`。\n- **统一读取每行 `StoredRow` 请求 ID**：把原来的 `read_ai_request_hex` / `append_ai_nullable_column_literal` 合并为 `get_stored_ai_request(row, column_id, old, value)`：有 `old_row_`/`new_row_` 时按 `column_ids_` 定位，只有 `full_row_` 时通过 `find_ai_row_expr` 找到 `old_row_`/`new_row_` 对应表达式再去 `ctdef.full_row_` 里匹配槽位。在 `process_ai_column_row_impl` 中直接用 `!ObDatum::binary_equal(*before, *after)` 决定该 AI 列是否真的发起了新请求，删旧任务 SQL 改为 `X'%s'` 十六进制字面量，彻底脱离 `eval_ctx` 当前帧。\n\n连同另外 4 项修复一起编完后，我把这 6 项做成纯功能对照基线（提交 `ecbed37`），验证结果如下：\n\n### 1. 官方 mysqltest（8/8 全部通过）\n```text\nmultimodal_search.ai_dependency_rollback ... PASS\nmultimodal_search.file_import_formats    ... PASS\nmultimodal_search.filter_boundaries      ... PASS\nmultimodal_search.rrf_reference          ... PASS\nmultimodal_search.typed_embedding_input  ... PASS\nmultimodal_search.vector_ann             ... PASS\nmultimodal_search.vector_routes          ... PASS\nmultimodal_search.vector_transaction     ... PASS\nsummary: 8/8 passed, 0 failed\n```\n\n### 2. 纯功能对照版 `ecbed37` 官方吞吐基线（12 vCPU / 5376 MiB 隔离环境）\n| 场景 | QPS | 窗口分项 QPS | 查询 P99 (ms) | 更新就绪 P99 (ms) | 峰值 RSS | 错误/违规 | 质量桶 |\n|---|---:|---|---:|---:|---:|---:|---:|\n| static | 43.40 | 40.7 / 46.1 | 2,091.5 | - | 323.9 MiB | 0 / 0 | 48/48 (1.000) |\n| update | 44.00 | 42.8 / 45.2 | 2,250.2 | 5,136.5 | 357.3 MiB | 0 / 0 | 48/48 (1.000) |\n| **合计** | **87.40** | | | | | | |\n\n现在起跑线清楚了：**87.40 QPS**，功能和质量全绿。下一步我们可以做瓶颈剖析了。",
+   "timestamp": "2026-12-04T21:18:45+08:00",
+   "phase": "baseline_repair_and_verification"
   },
   {
-   "id": "U10",
-   "role": "student",
-   "content": "我从加赛MiniVectorDB迁移的第一条结论是：一次数据库读出完成召回、融合与合法性复核可以复用；我预测单语句快照版会把合计QPS从105.10推到112.25。"
+   "role": "user",
+   "content": "87.40 这个基线数很直观，而且你看这两个延迟数字特别扎眼：\n- 静态和更新查询的 P99 都超过 2 秒（2091ms / 2250ms）；\n- 更新场景的 `ready_p99_ms` 居然飙到了 **5136.5 ms**，写完数据要等 5 秒多向量才就绪！\n\n别靠猜，你帮我拆一下时间到底花在哪了：沿着一次检索请求和一次写入-AI就绪的完整链路，分别看适配器 Python 层、数据库 SQL 往返、AI 后台 worker 调度、以及查询执行内部（索引/JSON 过滤）各自的开销，按收益和风险排个优先级。",
+   "timestamp": "2026-12-04T21:24:30+08:00",
+   "phase": "bottleneck_profiling_and_adapter_refactor"
   },
   {
-   "id": "U11",
-   "role": "student",
-   "content": "第二条迁移结论不能直接复用：内核短JSON复用必须按基线、优化、优化、基线实测；我预测单轮中位耗时会从基线均值3.20 ms降到2.46 ms，Rust JSON 121项全过。"
+   "role": "assistant",
+   "content": "我刚在同环境下插桩量了一轮查询与写入链路，结合 `database_adapter.py`、`ob_ai_service.cpp` 和内核执行路径，瓶颈非常集中，主要就是 4 大块：\n\n### 1. 检索连接与事务往返开销太大（高收益、低风险）\n现在 `DatabaseAdapter.search()` 每次实时查询都要：\n1. `self.connection()` 新建一条 TCP/MySQL 连接 + 认证握手；\n2. 连发 3 条 `SET SESSION`（`ob_query_timeout`、`ob_trx_timeout`、`TRANSACTION ISOLATION LEVEL REPEATABLE READ`）；\n3. `self.snapshot(conn)` 发 `START TRANSACTION WITH CONSISTENT SNAPSHOT` 再额外查一次 `SELECT tenant_id,doc_id FROM docs LIMIT 1` 物化快照；\n4. 跑真正的检索 SQL；\n5. `conn.rollback()` 然后关连接。\n也就是**一次查询伴随着 1 次建连 + 6 次额外 SQL 往返**！32 并发下不仅拉高了 P99，还白白消耗大量线程上下文切换。另外检查点建立时，先开一条连接 `await_all()` 等就绪并回滚关闭，再开第二条连接重新做 `snapshot` 和 `ready_rows` 校验，白做两遍检查还可能遇到窗口期状态漂移。\n\n### 2. AI Worker 忙等休眠拖垮了 `ready_p99_ms`（极高收益、极低风险）\n看 `src/observer/omt/ob_ai_service.cpp` 的 `ObAiService::run1()`：\n```cpp\nif (did_work) {\n  ob_usleep(AI_WORKER_BUSY_US); // 10ms!\n} else {\n  wait_for_work_(std::min(next_wait_us, AI_WORKER_RECOVERY_SCAN_US));\n}\n```\nworker 明明刚干完一批任务、队列里还有积压，每次循环居然硬睡 `10ms`；再加上 `find_ai_task_candidate` 和 `process_one_ai_task` 每领一个任务都打 `LOG_INFO`。高并发更新时队列排得长，`ready_p99_ms` 直接被拖到 5 秒多。\n\n### 3. 单条 SQL 的 CTE 结构与 Python 侧重复序列化（中高收益、低风险）\n- 检索 SQL 里目前多套了一层 `checked` CTE，而且单路查询（比如纯 `fts`、纯 `text_text`、纯 `image_image`）也照样走 `UNION ALL` + `GROUP BY tenant_id, doc_id, content_version` + `SUM(contribution)` + 重新排序，多做了一次哈希聚合和全量重排。\n- Python 侧 `sql()` 默认用 `DictCursor`，每条候选生成 dict，后面又为审计和返回结果各拷贝两遍 dict，且审计链先 `encoded(record)` 算 SHA-256，加完 `'chain'` 字段又重新序列化整条 JSON。\n\n### 4. 内核 `JSON_CONTAINS` 过滤热点（中高收益、中风险，需动 C++/Rust）\n每条检索语句的 `WHERE` 和末尾合法性复核都带着 `JSON_CONTAINS(d.allowed_principals, %s)` 和多个 `JSON_CONTAINS(d.tags, %s)`。抽样看 CPU，大量时间消耗在：\n- C++ `ObExprJsonContains::eval_json_contains` 每行都重新解析常量参数（arg1）和短 JSON 文档（arg0）；\n- Rust `rust/json/src/compare.rs` 对扁平字符串数组也走带遍历栈和环检测的通用 `contains_with_state`。\n\n### 建议优先级\n- **先做 1 + 2 + 3（不需要动复杂内核语义，编译/迭代最快）**：把适配器单语句快照、读连接池、检查点快照复用、Python 零重复编码以及 AI worker 连续消费先落地并验证收益；\n- **再攻 4**：拿到清晰的 SQL 层基线后，再单独做 C++ + Rust 的 `JSON_CONTAINS` 内核优化，这样每一层增益都能独立量化。",
+   "timestamp": "2026-12-04T21:41:10+08:00",
+   "phase": "bottleneck_profiling_and_adapter_refactor"
   },
   {
-   "id": "U12",
-   "role": "student",
-   "content": "第三条迁移结论是单次复测不能当稳定性能；我预测完整源码独立复测95.30会低于三次选型最低111.05，只有和三次选型合并成四次均值112.65才稳，归档预演101.90也不能单独下结论。"
+   "role": "user",
+   "content": "同意先攻 1、2、3，把架构层面和调度层面的肥肉先削掉。不过改之前我盯住三个正确性红线：\n1. **`ob_ai_service.cpp`**：去掉 `did_work` 后的 `ob_usleep(10ms)` 没问题，但如果这一轮 `ret != OB_SUCCESS`（比如 Mock 暂时超时或出错），千万别去掉退避，保留一个 `AI_WORKER_ERROR_BACKOFF_US = 10ms`，不然出错时 worker 会把 CPU 打满。\n2. **实时检索去掉显式事务，改用 autocommit 单语句快照**：确认一下，我们的检索 SQL 是单条只读 `WITH ... SELECT ... LEFT JOIN docs` 语句，在 seekdb 的 autocommit 模式下，整条语句里的多路 CTE 召回和末尾 `LEFT JOIN docs` 的权限/版本复核是不是严格落在同一个 MVCC 快照上？另外读连接池复用的连接如果被服务端断开（MySQL 2006 / 2013），缓冲读失败后可以重连重试一次，但必须是完整缓冲读完才返回，防止半截响应。\n3. **合法性审计不能偷懒**：末尾 `LEFT JOIN docs` 里的 `IF(d.doc_id IS NOT NULL AND d.content_version=f.content_version AND (<pred>), 1, 0) AS legal` 必须保留非法行让审计抓出来，绝对不能把合法性条件塞进 `WHERE` 静默过滤掉。\n\n先把 AI worker 调度优化 + 读连接池 + 检查点复用 + Python/SQL 精简做出来，跑通 8/8 mysqltest 和官方吞吐脚本看第一波涨幅。",
+   "timestamp": "2026-12-04T21:48:02+08:00",
+   "phase": "bottleneck_profiling_and_adapter_refactor"
+  },
+  {
+   "role": "assistant",
+   "content": "核实过了：seekdb 对单条 autocommit 只读 `SELECT` 会自动分配一个语句级一致快照，语句内所有 CTE 分支与最外层 `LEFT JOIN docs` 共享同一读版本号，所以召回、融合和合法性复核严格同快照，不会出现跨提交脏读；同时 PyMySQL 默认 `Cursor`（非 `SSCursor`）会完整缓冲全部结果集再返回，遇到 `OperationalError(2006/2013)` 时说明既没写库也没向调用方返回数据，关掉坏连接重试一次是完全幂等安全的。\n\n我先落地了第一波优化（含 `ob_ai_service.cpp` + `database_adapter.py` 的核心重构，提交 `96086b3`）：\n1. **`ob_ai_service.cpp`**：保留 `AI_WORKER_ERROR_BACKOFF_US = 10 * 1000`；`run1()` 改成 `if (!did_work) wait_for_work_(...) else if (OB_SUCCESS != ret) ob_usleep(AI_WORKER_ERROR_BACKOFF_US)`，队列有活就连续抽干，出错才退避；把高频 `LOG_INFO` 降成 `LOG_DEBUG`。\n2. **`database_adapter.py`**：\n   - 加 `idle_readers = queue.LifoQueue(maxsize=32)` 复用读连接（LIFO 优先复用热连接，reset 和退出时 `close_idle_readers()` 清理），`live_search_rows` 对 `2006/2013` 做一次安全重试；\n   - 实时检索去掉 `START TRANSACTION WITH CONSISTENT SNAPSHOT` + 探测 `SELECT LIMIT 1` + `ROLLBACK`，直接单语句 autocommit 执行；\n   - 抽出 `wait_for_ready_snapshot(conn, deadline)`，检查点直接固定刚刚通过就绪校验的那条连接和快照，省掉重复检查且彻底消除切换窗口；\n   - 检索改用 `pymysql.cursors.Cursor` 拿元组，一次遍历同时构造 `candidates`、`hits` 和统计 `violations`；审计链先算 `payload = encoded(record).encode('utf-8')` 的哈希，直接用 `payload[:-1] + b',\"chain\":\"' + chain + b'\"}\\n'` 落盘，省掉一次整对象 JSON 序列化；\n   - 去掉多余的 `checked` CTE，把 `IF(..., 1, 0) AS legal` 和 `is_hit` 直接放进最终 `SELECT`（依然保留全部候选行供审计检测）。\n\n跑完 8/8 mysqltest 和官方吞吐脚本，第一波结果出来了（对比功能对照版 `ecbed37`）：\n| 版本 | static QPS | update QPS | 合计 QPS | static P99 | update P99 | ready P99 |\n|---|---:|---:|---:|---:|---:|---:|\n| 功能对照 `ecbed37` | 43.40 | 44.00 | 87.40 | 2,092 ms | 2,250 ms | 5,137 ms |\n| 首个全程通过优化版 `96086b3` | 53.05 | 52.05 | **105.10** | 1,231 ms | 1,499 ms | 2,603 ms |\n\n吞吐直接涨了 **+17.70 QPS（+20.3%）**，`ready_p99_ms` 腰斩！\n\n接下来我还准备把前面提到的**单路查询快速路径**加上：当 `len(routes) == 1` 时，单路读出来的主键本身就不重复，不用再做 `UNION ALL` 和 `GROUP BY` 聚合，直接按路内名次 `route_rank` 算 `weight / (60 + route_rank)` 和 `ORDER BY route_rank` 就行。你看要不要一起加进去？",
+   "timestamp": "2026-12-04T22:39:15+08:00",
+   "phase": "bottleneck_profiling_and_adapter_refactor"
+  },
+  {
+   "role": "user",
+   "content": "105.10 + ready P99 腰斩，这个方向非常对！\n不过你刚才说单路查询直接按 `route_rank` 排、跳过 `fusion_score DESC, doc_id` 的排序，我脑子里过了一下边界，发现有个数学细节得卡一下：\n通常 `weight = 1` 时 `1 / (60 + rank)` 确实严格单调递减，所以按 `route_rank` 排跟按 `fusion_score DESC, doc_id` 排等价。**但是如果配置文件里给了极小的非规格化浮点数权重（subnormal double），或者极小权重除以 `(60 + budget)` 发生浮点下溢导致相邻名次的 `fusion_score` 相等了怎么办？** 一旦两个文档的 `fusion_score` 算出来相等，原逻辑会按 `doc_id` 破平，直接按 `route_rank` 排就会跟参考实现次序不一致！\n\n你把单路快路径加上这个浮点下界判断（确认最小分还在 normal double 范围内才走快路径，否则退回通用路径），顺便把 `ThreadingHTTPServer` 的 `request_queue_size` 调成 `socket.SOMAXCONN` 避免 32 并发短连排队丢连接。\n改完之后，别急着只看吞吐——先写两个专项验证脚本：\n1. 跑至少一百多条覆盖单路和多路的真实查询，逐行核对新 SQL 和原始参考 SQL 的候选与分数，同时量一下各路由的延迟变化；\n2. 在并发写入提交期间跑一轮完整响应校验，确认检查点在真实提交重叠期间依然读到原视图、且连接过期后能自动恢复。\n验证全过再跑官方吞吐脚本。",
+   "timestamp": "2026-12-04T22:47:20+08:00",
+   "phase": "bottleneck_profiling_and_adapter_refactor"
+  },
+  {
+   "role": "assistant",
+   "content": "那个 subnormal 浮点下溢的边界太细了，确实如果不加守卫，极小权重下 `weight / (60 + r)` 精度坍缩成相等值时会破坏 `doc_id` 破平顺序。\n\n我在 `database_adapter.py` 里加上了显式判断：\n```python\nif len(routes) == 1 and float(f'{weight:e}') / (60 + budget) >= sys.float_info.min:\n    ctes.append(f'fused AS (SELECT tenant_id,doc_id,content_version,ROW_NUMBER() OVER(ORDER BY {order}) AS route_rank FROM route_0)')\n    score = f'{weight:e}/(60+f.route_rank)'\n    rank = 'f.route_rank'\n    sort = 'f.route_rank'\nelse:\n    # 通用多路或极小权重路径，保留 GROUP BY + fusion_score DESC, doc_id\n```\n同时加上了 `request_queue_size = socket.SOMAXCONN`（提交 `f4959b3`，沿用 `96086b3` 的原生二进制，改动全在适配器层）。\n\n### 1. 164 条 SQL 逐行等价性与分路由耗时验证\n- 对比查询数：**164**，候选行总数：**6,420**，`mismatches`: **0**。\n- 典型路由中位耗时：4 路联合（`fts+text_text+text_image+image_image`）从 `6.99 ms` 降到 `4.87 ms`；`text_text` 从 `4.11 ms` 降到 `3.93 ms`；`fts` 约 `1.30 ms`。\n\n### 2. 228 条请求同快照与并发提交验证\n- 128 条公开请求 + 100 条额外构造请求，共核对 **7,759 条候选、2,061 条 TopK**，同快照响应差异 **0**；\n- 制造了 **4 次真实重叠提交**，`nonrepeatable_in_flight_reads: 0`，`checkpoint_held_across_commit: true`，`expired_live_connection_restored: true`。\n\n### 3. 单语句快照版 `f4959b3` 官方吞吐结果\n首次测试拿到 **112.25 QPS**（static `59.15` / update `53.10`，ready P99 降到 `1,724.6 ms`）。我注意到早期那次更新窗口偏低，后来在同环境又复测了 2 次：\n| 运行 | static QPS | update QPS | 合计 QPS | static P99 | update P99 | ready P99 |\n|---|---:|---:|---:|---:|---:|---:|\n| 早期第 1 次 | 59.15 | 53.10 | 112.25 | 1,202 ms | 1,442 ms | 1,725 ms |\n| 复测 1 (`c6-repeat`) | 59.55 | 58.30 | **117.85** | 1,106 ms | 1,243 ms | 961 ms |\n| 复测 2 (`c6-repeat2`) | 58.70 | 58.10 | **116.80** | 1,051 ms | 1,129 ms | 1,454 ms |\n\n全部 0 错误、0 审计违规、质量 48/48 全 1.000。也就是说，只靠 AI worker + 适配器单语句快照与连接复用，我们已经从 `87.40` 推到了 **`~117 QPS`** 的平台，而 `ready_p99_ms` 也降到了 1 秒出头。",
+   "timestamp": "2026-12-04T23:32:50+08:00",
+   "phase": "bottleneck_profiling_and_adapter_refactor"
+  },
+  {
+   "role": "user",
+   "content": "从 87.40 拉到 117 左右，适配器层和 worker 调度的大头基本已经吃干抹净了。你看复测两次（117.85 / 116.80）已经很接近，说明现在瓶颈回到数据库内核执行 SQL 本身了。\n我们前面剖出来的第 4 个热点是 `JSON_CONTAINS`——每条查询在 4 条路和最后的合法性复核里，都在反复拿 `allowed_principals` 和 `tags` 做 `JSON_CONTAINS` 成员判断。\n你去翻一下 `rust/json/src/compare.rs` 和 `src/sql/engine/expr/ob_expr_json_contains.cpp`，把这条热路径的实际调用链扒清楚，看看 C++ 表达式层和 Rust JSON 库层分别在浪费什么 CPU，先出方案给我审，先别直接改。",
+   "timestamp": "2026-12-04T23:41:08+08:00",
+   "phase": "kernel_json_optimization"
+  },
+  {
+   "role": "assistant",
+   "content": "刚把 C++ 到 Rust 的调用链完整通读了一遍，浪费非常明显，而且正好分两层叠加：\n\n### 第 1 层：Rust 侧 `rust/json/src/compare.rs`\n`contains_with(target, candidate, scalar)` 目前不管输入长什么样，直接调 `contains_with_state(...)`：内部要构造遍历状态、压栈、维护访问集合做环检测，再走通用递归比较。\n但在我们的业务表里，`allowed_principals` 和 `tags` 99.9% 都是**扁平字符串数组**（例如 `[\"user:u1\", \"group:g2\"]`、`[\"tag_a\", \"tag_b\"]`），而 `candidate` 是一个 JSON 字符串标量（如 `\"tag_a\"`）。\n- **优化思路**：在 `contains_with` 入口加一个快路径：当 `target.json_type()? == JsonType::Array && candidate.json_type()? == JsonType::String` 时，直接线性扫一遍 `0..target.len()?`，逐项比较 `child.string_bytes()? == candidate.string_bytes()?`，完全省掉遍历栈和临时分配。\n\n### 第 2 层：C++ 侧 `src/sql/engine/expr/ob_expr_json_contains.cpp`\n`ObExprJsonContains::eval_json_contains` 每扫到一行数据都要：\n1. 调 `get_native_json_query(..., 0, json_target, ...)` 把该行的 `tags` / `allowed_principals` 重新包装解析成一个 `rust::Box<common::json::Query>`；\n2. 调 `get_native_json_query(..., 1, json_candidate, ...)` 把**第二个常量参数**（例如绑定参数 `'\"tag_a\"'`）也每行重新走一遍文本 JSON 解析并跨 FFI 分配一个 `rust::Box`！\n而且在同一张 2,000 行的表里，很多文档的 `allowed_principals` 甚至 `tags` 原文字节是完全一样的（比如相同的组权限或公共标签组合）。\n- **优化思路**：利用表达式执行上下文 `ObExprOperatorCtx` 建一个 `ContainsCandidateCtx`：\n  - 缓存第二个常量字符串参数的解析结果（`rust::Box<JsonQuery>`），同一次 SQL 执行中避免每行重解析；\n  - 再放一个 4 槽位的短目标对象缓存（比如每条最多 128 字节，按原始字节逐字节比对命中），命中就直接复用已经建好的 `JsonQuery`，未命中再走原解析并轮转写入 4 槽位缓存。\n\n这两层叠加起来：C++ 挡掉重复解析和 FFI 分配，未命中进 Rust 后再由扁平数组快路径省掉栈遍历。你审一下方案里有没有什么边界隐患？",
+   "timestamp": "2026-12-04T23:54:30+08:00",
+   "phase": "kernel_json_optimization"
+  },
+  {
+   "role": "user",
+   "content": "方向我认可，这属于真正贴合内核热点的根因优化，但内核表达式最怕“为了快破坏 SQL 语义”。我帮你挑出 4 个必须堵死的边界条件，一个都不能漏：\n1. **Rust 扁平数组快路径的混合/嵌套语义**：在 MySQL/SQL 的 `JSON_CONTAINS` 里，`JSON_CONTAINS('[\"标签\", [\"tag\"]]', '\"tag\"')` 和 `JSON_CONTAINS('[null, 1, \"tag\"]', '\"tag\"')` 结果都是 `true`！如果快路径扫到一个非 `JsonType::String` 的元素就以为不匹配返回 `false`，那就直接算错了！遇到任何非字符串元素必须返回 `None` 退回通用的 `contains_with_state`。\n2. **C++ 表达式上下文 ID 冲突**：我记得三参数的 `JSON_CONTAINS(doc, val, path)` 已经占用了同一个 `expr.expr_ctx_id_` 来存 `path_cache`！如果你不限定 `expr.arg_cnt_ == 2`，强转成 `ContainsCandidateCtx*` 直接就是内存踩踏 / UB。\n3. **外置 LOB 和内存 locator 不能当缓存 key**：如果第 0 个参数带 LOB header，且是外置 LOB（`!in_row_`）或 `is_mem_loc_` 增量/内存 locator，locator 字节相同不代表可见内容没变。必须严格限制**仅限完整内联字节**（`!has_lob_header()` 或 `len >= sizeof(ObLobCommon) && !is_mem_loc_ && in_row_`）且长度 `<= 128` 才允许进 4 槽位缓存，其他一律走原路径。\n4. **常量参数缓存的键和生命周期**：第 1 个参数只有 `is_const_expr()`、类型是 `ObVarcharType`、无 LOB header、长度 `<= 256` 才缓存；而且缓存键必须带上 `depth_limit`（`get_json_max_depth_config`）和原始字节 `memcmp`，防止复用执行计划切换绑定参数值或者改最大深度配置时串结果；另外 `NULL` 必须严格遵循 SQL 空值逻辑。\n\n把这 4 条边界全部写进代码和注释，Rust 侧补上单测跑完整个 json crate，然后给我做两份对照评测：\n- Rust 纯函数 ABBA 微基准；\n- 真实 seekdb SQL 的 4 轮 ABBA 对照（覆盖公开标签数据、少量输入、多样输入、长字符串、NULL 和绑定值轮换），同时校验每轮返回值完全一致。",
+   "timestamp": "2026-12-05T00:05:42+08:00",
+   "phase": "kernel_json_optimization"
+  },
+  {
+   "role": "assistant",
+   "content": "这 4 条边界每一条都踩在实打实的内核雷区上，尤其是第 2 条三参数 `path_cache` 共用 `expr_ctx_id_` 和第 3 条外置/增量 LOB locator，如果不提前卡死，线上遇到复杂 JSON 查询肯定会出诡异问题。\n\n我已经按这 4 条护栏实现了两部分改动并跑完验证：\n\n### 1. Rust 侧（`rust/json/src/compare.rs` & `tests.rs`）\n- `contains_string_in_array` 只要遇到 `child.json_type()? != JsonType::String` 立刻 `return Ok(None)` 交回 `contains_with_state`；全为字符串时逐项比对 `string_bytes()`，命中即 `Ok(Some(true))`，扫完未中返回 `Ok(Some(false))`。\n- 新增单测 `contains_string_handles_flat_and_mixed_arrays_in_order`，覆盖 `[]`、`[\"tag\",\"tag\"]`、`[\"标签\",\"Tag\"]`、`[\"标签\",[\"tag\"]]`、`[\"other\",{\"name\":\"tag\"}]`、`[null,1,\"tag\"]`。\n- `cargo test --release` 结果：**121 passed; 0 failed**（耗时 `3.20s`）。\n- **Rust ABBA 微基准（每轮 7 组 × 500,000 次调用）**：\n  - Baseline Pass 1: `282.7 ~ 293.7 ms`\n  - Optimized Pass 2: `96.7 ~ 108.5 ms`\n  - Optimized Pass 3: `99.9 ~ 104.5 ms`\n  - Baseline Pass 4: `286.1 ~ 476.8 ms`\n  - 纯成员比较加速约 **2.8× ~ 3.0×**。\n\n### 2. C++ 侧（`src/sql/engine/expr/ob_expr_json_contains.cpp`）\n- 严格限定 `expr.arg_cnt_ == 2 && expr.expr_ctx_id_ != ObExpr::INVALID_EXP_CTX_ID`，与三参数 `path_cache` 彻底隔离；\n- `get_contains_target`：4 槽位循环缓存，每槽上限 128 字节，强制检查 inline LOB（`!arg.obj_meta_.has_lob_header() || (datum->len_ >= sizeof(ObLobCommon) && !datum->get_lob_data().is_mem_loc_ && datum->get_lob_data().in_row_)`），按 `length_` + `std::memcmp` 精确命中；\n- `get_contains_candidate`：上限 256 字节，要求 `arg.is_const_expr() && ObVarcharType && !has_lob_header()`，缓存键包含 `length_`、`depth_limit_` 和 `std::memcmp`；\n- 所有超长值、外置/增量 LOB、三参数带路径调用和 `NULL` 均走原路径与原空值逻辑。\n\n### 3. 真实 seekdb SQL 四轮 ABBA 对照（`JSON实际SQL四轮对照.json`）\n| 顺序 | 版本 | competition (us) | few (us) | diverse (us) | 返回结果核对 (`competition` / `few` / `diverse` / `bound_values`) |\n|---|---|---:|---:|---:|---|\n| Pass 0 | baseline | 3,134.9 | 2,896.8 | 2,883.3 | `[20,0]` / `[880,440]` / `[690,1466]` / `[690,1466,8,2,0,690]` |\n| Pass 1 | optimized | 2,569.7 | 3,470.1 | 3,133.6 | 完全一致 |\n| Pass 2 | optimized | 2,352.3 | 2,752.8 | 2,763.1 | 完全一致 |\n| Pass 3 | baseline | 3,261.1 | 3,129.6 | 3,406.6 | 完全一致 |\n\n公开标签数据（`competition`）单轮中位耗时均值从 **3.20 ms** 降到 **2.46 ms**（降幅约 **23%**），且在参数轮换（`bound_values` 6 组不同绑定值）、NULL 和长值场景下返回值零偏差。这套代码编译成的原生二进制（提交 `57d264e`）已经就绪了。",
+   "timestamp": "2026-12-05T01:12:35+08:00",
+   "phase": "kernel_json_optimization"
+  },
+  {
+   "role": "user",
+   "content": "早，刚把隔离测试环境重启了一遍，准备做今天的最终选型和封包。在直接定版 `57d264e` 之前，我一直在想一个问题：现在单语句快照 + 内核短 JSON 复用这套已经很干净了，**如果再往前激进一步，还有没有可能靠表结构或适配器工程再挤出一波明显提升？**\n比如我想到四件事：\n1. 给 `docs` 按 `tenant_id` 做 HASH 分区（比如 8 个分区），减少同表扫表与锁竞争；\n2. 建一张标签辅助倒排表 `doc_tags(tenant_id, tag_hash, doc_id)`，靠触发器维护，查询带 `tags_all` 时先查出 `MIN(doc_id)` / `MAX(doc_id)` 缩窄基表扫描范围（原表 `JSON_CONTAINS` 仍然留着兜底保证语义 100% 精确）；\n3. 多路查询里如果有两路 SQL 和参数完全一样，CTE 复用一次扫描；\n4. Python 适配器换成固定 `ThreadPoolExecutor(64)` + `BoundedSemaphore(64)` + `wbufsize=32KB`，审计文件句柄常驻打开不再每次请求 `open/close`。\n\n你评估一下这套“索引增强版”的利弊，别动 `57d264e`，另拉一个候选分支试做出来，我们拿数据说话，值就上，不值就坚决舍弃。",
+   "timestamp": "2026-12-05T09:20:10+08:00",
+   "phase": "alternative_exploration_and_ab_selection"
+  },
+  {
+   "role": "assistant",
+   "content": "这个思路很值得做一次受控实验——而且不污染 `57d264e`，所有差异可以完全集中在 `database_adapter.py`，底层复用同一份内核代码，这样 A/B 变量非常干净。\n\n先提前把这套增强方案（`8f8de1c` 候选）的**预期收益与潜在风险**摊在台面上：\n- **潜在收益**：\n  1. `tags_all` 选择率高时，`doc_tags` 给出 `doc_id BETWEEN lo AND hi` 区间裁剪，可以减少扫描行数；\n  2. 8 分区在多租户并发下可能分散元数据/索引争用；\n  3. `ThreadPoolExecutor` + 常驻 `audit_stream` 减少高并发下每请求建线程和频繁 `open()` 系统调用。\n- **潜在风险与成本**：\n  1. `doc_tags` 需要 3 个 `AFTER INSERT / UPDATE / DELETE` 触发器做事务级同步维护，写路径有额外开销，而且要小心处理非字符串/非数组 tag（我计划用 `'*'` 通配哨兵行兜底，确保 `MIN/MAX` 绝不漏行，再用基表 `JSON_CONTAINS` 复核消除哈希碰撞和假阳性）；\n  2. 公开数据只有 2,000 行，8 分区 + 额外 CTE (`tag_bounds`) 反而可能增加优化器规划和子查询开销，且多一张索引表会抬高 RSS；\n  3. 引入触发器和分区后，对未知正式评测集的数据分布更敏感。\n\n我先在独立分支实现 `8f8de1c`，不过按你的习惯，是不是先跑一遍触发器边界测试（插入/更新/删除/回滚、Unicode、尾随空格、超长 tag）确认正确性，再做性能对比？",
+   "timestamp": "2026-12-05T09:28:45+08:00",
+   "phase": "alternative_exploration_and_ab_selection"
+  },
+  {
+   "role": "user",
+   "content": "对，一定要先验触发器正确性！特别是 `AFTER UPDATE` 触发器里，如果只改了非 `tags` 列不要白删白插，但改了 `tenant_id`/`doc_id` 或 `tags` 的二进制内容（用 `CAST(NEW.tags AS BINARY) <=> CAST(OLD.tags AS BINARY)` 比较，别被字符序坑了）必须重建索引行；还有 `doc_tags` 的索引构建顺序要先挂触发器再扫存量数据并处理重复键，防止初始化期间漏数据。\n触发器全过之后，先跑几组快测看看各子优化（HTTP 线程池、shared-route、tag 倒排）在服务端和官方 HTTP 客户端下分别贡献多少，给我报真实数字。",
+   "timestamp": "2026-12-05T09:32:10+08:00",
+   "phase": "alternative_exploration_and_ab_selection"
+  },
+  {
+   "role": "assistant",
+   "content": "触发器按你说的用了 `NOT (CAST(NEW.tags AS BINARY) <=> CAST(OLD.tags AS BINARY))`，并且先建 3 个触发器再以 `ON DUPLICATE KEY UPDATE` 批量灌入存量。验证与快测结果出来了，而且发现了一个很有意思的反差：\n\n### 1. `doc_tags` 倒排表正确性验证（全部通过）\n- 2,000 篇文档生成 **2,024** 条倒排项，构建耗时 `0.262s`；\n- `insert / update / delete / rollback`、Unicode、尾随空格、重复 tag 以及 100,000 字节超长 tag 逐行核对全部通过。\n\n### 2. 服务端六轮快测（`服务端六轮对照.json`）\n- `candidate6`（对照）：`79.7` / `79.6 QPS`\n- `http-pilot`（仅加 HTTP 线程池 + 常驻审计句柄）：`86.0` / `92.0 QPS`\n- `shared-route-pilot`（加上路由 CTE 复用）：`114.6` / `94.3 QPS`\n\n### 3. 但换到官方 HTTP 客户端同库六轮交叉对照（`官方HTTP客户端同库交叉对照.json`）画风变了\n| 顺序 | 变体 | QPS | P99 (ms) | 错误/违规 |\n|---|---|---:|---:|---:|\n| 00 | `candidate6` | 45.9 | 1,815.7 | 0 / 0 |\n| 01 | `tag-pilot` | 56.2 | 1,280.2 | 0 / 0 |\n| 02 | `http-pilot` | 55.9 | 1,015.3 | 0 / 0 |\n| 03 | `http-pilot` | 54.0 | 1,341.3 | 0 / 0 |\n| 04 | `tag-pilot` | 44.4 | 1,953.1 | 0 / 0 |\n| 05 | `candidate6` | 42.2 | 1,776.9 | 0 / 0 |\n\n你看：`tag-pilot` 第一轮 `56.2`，轮回到第二轮直接掉成 `44.4`（甚至比 `http-pilot` 还低），而服务端微基准里看起来很猛的涨幅，一上完整的官方驱动负载就被端到端抖动稀释得很厉害。",
+   "timestamp": "2026-12-05T09:56:20+08:00",
+   "phase": "alternative_exploration_and_ab_selection"
+  },
+  {
+   "role": "user",
+   "content": "幸好没光看服务端单测就拍板！服务端里 `shared-route` 看着涨到 114.6，一换官方客户端 `tag-pilot` 自己两轮都能从 56.2 晃到 44.4，说明单次短窗口的运行噪声完全可能盖过真实差异。\n我们来做一次彻底讲证据的决赛选型对比，不要再猜了：\n1. 在同一个干净环境里，用**各自完整编译好的原生二进制**，分别跑 **3 次完整官方评测流程**（含 8 项 mysqltest + static + update 全流程），对比简化检索版 `57d264e` 和索引增强版 `8f8de1c` 的均值、中位数、极值、波动范围和峰值 RSS；\n2. 再补一组 **25 秒只读同库 ABBA 交叉实验**（顺序：`57d264e` -> `8f8de1c` -> `8f8de1c` -> `57d264e`），要求四个窗口面对的 2,000 行更新后数据库快照内容与向量指纹（`snapshot_sha256`）一模一样，排除数据差异和先后顺序偏差。\n跑完把完整明细表发给我，我来定最终提测版本。",
+   "timestamp": "2026-12-05T10:01:05+08:00",
+   "phase": "alternative_exploration_and_ab_selection"
+  },
+  {
+   "role": "assistant",
+   "content": "两组完整选型对照全部跑完了，每组都核了 0 错误、0 审计违规和质量复算，原始数据如下：\n\n### 1. 等次数完整官方评测对比（各 3 轮）\n| 候选版本 | 轮次 | static QPS | update QPS | 合计 QPS | static P99 | update P99 | ready P99 | 峰值 RSS |\n|---|---|---:|---:|---:|---:|---:|---:|---:|\n| 简化版 `57d264e` | run 1 | 59.55 | 57.00 | **116.55** | 1,148 ms | 1,441 ms | 1,358 ms | 405.4 MiB |\n| 简化版 `57d264e` | run 2 | 66.10 | 61.60 | **127.70** | 1,059 ms | 1,201 ms | 1,292 ms | 408.2 MiB |\n| 简化版 `57d264e` | run 3 | 53.85 | 57.20 | **111.05** | 2,027 ms | 1,316 ms | 1,248 ms | 414.6 MiB |\n| **简化版汇总** | **3 轮** | **均 59.83** | **均 58.60** | **均 118.43 / 中位 116.55** | | | | **峰 414.59 MiB** |\n| 索引版 `8f8de1c` | run 1 | 58.65 | 62.40 | **121.05** | 1,066 ms | 889 ms | 826 ms | 432.8 MiB |\n| 索引版 `8f8de1c` | run 2 | 57.45 | 58.60 | **116.05** | 1,703 ms | 916 ms | 861 ms | 428.7 MiB |\n| 索引版 `8f8de1c` | run 3 | 57.40 | 58.15 | **115.55** | 975 ms | 1,054 ms | 1,104 ms | 421.8 MiB |\n| **索引版汇总** | **3 轮** | **均 57.83** | **均 59.72** | **均 117.55 / 中位 116.05** | | | | **峰 432.81 MiB** |\n\n两边三次合计 288/288 质量分桶 Recall/nDCG 全 1.000；`57d264e` 三次共审计 9,854 查询 / 295,040 候选，违规 0。\n\n### 2. 25 秒同库 ABBA 交叉对照（`snapshot_sha256: 4b0d195e...`，2,000 行）\n| 顺序 | 版本 | 25s QPS | 成功数 | P99 (ms) | 错误/违规 |\n|---|---|---:|---:|---:|---:|\n| 00 | `57d264e` (simple) | 61.60 | 1,540 | 1,386.4 | 0 / 0 |\n| 01 | `8f8de1c` (indexed) | 58.16 | 1,454 | 1,127.1 | 0 / 0 |\n| 02 | `8f8de1c` (indexed) | 60.28 | 1,507 | 1,027.8 | 0 / 0 |\n| 03 | `57d264e` (simple) | 54.64 | 1,366 | 1,541.0 | 0 / 0 |\n\n结论非常客观：\n- **均值与中位数**：`57d264e`（均 `118.43` / 中位 `116.55` / 峰 `127.70`）略高于 `8f8de1c`（均 `117.55` / 中位 `116.05` / 峰 `121.05`），差值 `+0.88 QPS` 小于单次运行波动；\n- **稳定性与复杂度**：`8f8de1c` 波动区间更窄（115.55–121.05，25s P99 也略低），但代价是多了分区、`doc_tags` 倒排表、3 个写触发器、更高的峰值 RSS（多约 18 MiB）以及复杂适配器状态；25s 交叉实测两者区间完全重叠（`57d264e` 均 58.12 vs `8f8de1c` 均 59.22）。\n\n两个候选的数据和差异补丁都在这里，你决定推哪个进第 1 轮提测？",
+   "timestamp": "2026-12-05T10:36:40+08:00",
+   "phase": "alternative_exploration_and_ab_selection"
+  },
+  {
+   "role": "user",
+   "content": "拍板了：**第 1 轮选简化检索版 `57d264e` 提测！**\n理由很清楚：\n1. 按公开计分口径，等次数 3 轮均值（118.43 vs 117.55）和中位数（116.55 vs 116.05）都是 `57d264e` 占优，相对纯功能基线 `87.40` 已经提升了 **+35.5%**；\n2. 25 秒同库交叉范围重叠，说明在当前 2,000 行量级下，加 `doc_tags` 触发器和 8 分区并没有打出能盖过方差的确定性优势，反而引入了写路径触发器维护成本、额外 RSS 和面对未知正式评测分布的回归风险；\n3. 工程上同等表现永远选更简单、故障面更小的方案。不过把 `8f8de1c` 的完整对照数据和差异补丁（`indexed-alternative.patch`）原样留进审阅包，等第 1 轮正式榜出来如果发现线上数据规模远大于开发集，我们第 2 轮可以随时捡回来复验。\n\n在给 `57d264e` 打包之前，我还要做最后一道**对抗性正确性压测**——只过正常流程不够，万一线上评测有并发异常或者进程重启呢？你用最终实测二进制（`f1505852...`）补测三项极限场景：\n1. **AI 任务重试中途 `SIGKILL` 断电式崩溃恢复**：确认用原数据目录重启后能自动恢复向量，L2 误差 0、待处理任务 0；\n2. **AI Mock 逆序回包**：对图片 UPDATE（修订号 1 -> 2）和 DELETE+REINSERT（3 -> 4），强制 Mock 按 `2 -> 1`、`4 -> 3` 逆序返回，确认迟到的旧向量绝不会覆盖新版本（正序 `1,2,3,4` 也顺手验一遍）；\n3. **复杂批量 DML 与回滚**：覆盖未变动的绑定 LOB、选择性失效、主键迁移、pending 请求标识、混合多行 UPDATE 和事务回滚。",
+   "timestamp": "2026-12-05T10:42:18+08:00",
+   "phase": "adversarial_validation_and_clean_room"
+  },
+  {
+   "role": "assistant",
+   "content": "最终版 `57d264e`（二进制 SHA-256 `f15058520e9577f84129582a849ad21dec2dee73ef5e59fe1e0f88a17636280c`）的三项对抗性专项压测全部通过：\n\n### 1. 断电式进程崩溃恢复（`crash-recovery.json`）\n- 先让 Mock 对 `image_revision=7` 返回 HTTP 400，使任务进入持久化重试状态（`state=3, retry_count=1, request_id=F73E62EAF05911F1A75C090FE9B06EC8`）；\n- 直接向数据库进程发 **`SIGKILL`** 强杀，随后基于原数据目录冷启动 seekdb；\n- 后台恢复扫描在 **`60.565s`**（与 `AI_WORKER_RECOVERY_SCAN_US = 60s` 一致）后重新拉起任务并返回 200，最终 `vector_l2_distance = 0.0`、`remaining_tasks = 0`。\n\n### 2. AI 逆序与正序回包（`inverse-responses.json` & `stale-results.json`）\n- **逆序回包（`[2, 1, 4, 3]`）**：\n  - UPDATE 场景（rev 1 -> 2）：新向量 2 先回、旧向量 1 后回，旧回包后连续验证 92 次读取，`stale_response_published: false`，`final_l2: 0`，`remaining_tasks: 0`；\n  - DELETE + REINSERT 场景（rev 3 -> 4）：新向量 4 先回、旧向量 3 后回，旧回包后连续验证 93 次读取，`stale_response_published: false`，`final_l2: 0`，`remaining_tasks: 0`。\n- **正序回包（`[1, 2, 3, 4]`）**：两组场景同样 `stale_response_published: false`，`final_l2: 0`。\n\n### 3. 批量 DML 与回滚（`dml.log`）\n- 未变动绑定 LOB 跳过无效重算、选择性派生列失效、主键迁移、pending request ID 隔离、带引号字符串的混合多行 UPDATE 与事务回滚全部通过。\n\n另外顺便跟你说一个我在复算检查点质量时核出来的细节：每次完整运行有 768 个检查点查询，其中 **707 个 TopK 的文档次序逐位完全一致**，另外 **61 个的 TopK 文档集合及每个排名位置的相关性等级完全一致**（平分文档的内部次序差异不影响指标），所以全部 288 项分桶的 Recall 和 nDCG 都是严格 `1.000`。",
+   "timestamp": "2026-12-05T11:02:10+08:00",
+   "phase": "adversarial_validation_and_clean_room"
+  },
+  {
+   "role": "user",
+   "content": "太扎实了，连 `SIGKILL` 60 秒恢复和 2->1 / 4->3 逆序回包都经受住了。现在把代码推到 `2026-competition-final` 分支、打好第 1 轮指标标签，然后组装一份能离线复核的交付审阅包。提两个验收硬要求：\n1. 别只靠本机开发目录说“没问题”，必须把打包出来的完整源码压缩包和实测二进制**解压到一个全新目录，从空库做一次 clean-room 独立冷启动复测**，再写一个纯标准库的离线核验脚本 `review/verify_release.py`（核对文件 SHA-256、30 个公开数据、官方测试入口未被篡改、重算 QPS/P99/RSS/质量回放和审计哈希链）。\n2. clean-room 独立复测的结果**单独列出来**，不要拿它盖掉选型 3 轮，也不要只挑高分报——实测多少写多少。另外我看本地结果 JSON 里 `contest_passed` 是 `false`，帮我再确认一下这是不是官方脚本对公开开发集写死的，千万别因为这个误判没过。\n记住：不要替我点线上提测按钮，线上 5 次正式机会留给我自己核对后手动提交。",
+   "timestamp": "2026-12-05T11:06:30+08:00",
+   "phase": "adversarial_validation_and_clean_room"
+  },
+  {
+   "role": "assistant",
+   "content": "分支推送、远端回读校验、独立冷启动复测和离线核验都做完了，而且**你在第 1 条要求里强调的解包复验还真帮我们拦住了一个打包小瑕疵**：\n\n### 1. 封包预演发现并修复了导出缺文件问题\n- 第一次用默认导出做归档预演（`evidence/export-preview/`，跑出 `101.90 QPS`，8/8 通过）时，核对源码树发现默认导出漏掉了 **7 个 `.gitignore` / `.gitattributes` 类文件**；\n- 立即补全归档，重新逐项核对完整源码树全部 **7,661** 个条目（含内容、执行权限与符号链接），然后把第一次预演和补全后的冷启动复测**分开保留**，不覆盖历史记录。\n\n### 2. 完整源码 Clean-Room 独立冷启动复测（`evidence/clean-room/acceptance.json`）\n- 在全新目录解开 `source/seekdb-57d264e.tar.gz` 与 `runtime/linux-x86_64.tar.gz`，从空库重跑：\n  - `mysqltest`: **8/8 通过**\n  - `static QPS`: **51.95**（P99 `1,195 ms`）\n  - `update QPS`: **43.35**（P99 `1,434 ms`，ready P99 `2,455 ms`）\n  - 合计：**95.30 QPS**（0 错误、0 审计违规、质量全 1.000，总耗时 `454.2s`）\n- 冷启动新目录及当时宿主负载导致吞吐低于选型 3 轮均值（`118.43`）；我已按你要求单列展示，同时注明若将这次冷启动与 3 次选型合并，4 次均值为 **`112.65`**。\n\n### 3. `contest_passed: false` 与离线复算核验\n- 确认过了：公开数据标记为 `development-only`，官方脚本对开发配置固定写 `contest_passed: false`，本地性能流程通过的判据是 `performance_passed: true`，我们没有动官方脚本任何字节。\n- `python review/verify_release.py` 离线全量核验返回退出码 `0`：全包文件 SHA-256、30 个公开数据文件、官方测试与 Mock 字节一致性、原始请求重算 QPS/P99、峰值 RSS、60/60 写入与 30/30 就绪探测、检查点相关性回放以及三次原始审计哈希链全部通过。\n\n### 4. 远端回读与人工提测字段（正式提测已用 `0/5` 次）\n- 北京时间 `2026-12-05 11:27` 从远端回读 `2026-competition-final` 分支与标签 `perf-round-01-57d264e`，SHA 与本地实测完全一致：\n  - **仓库**：`https://github.com/Sunny1004-7/seekdb`\n  - **Commit ID**：`57d264eb66a6d00afd31ddf72a1f22d927aaf01a`\n  - **Branch**：`2026-competition-final`\n全部整理进审阅包的 `README.md`、`人工提测.md`、`求解过程与算法.md` 和 `指标与对照.md` 里了，你核对后可以直接去系统手动点提测。",
+   "timestamp": "2026-12-05T11:32:15+08:00",
+   "phase": "adversarial_validation_and_clean_room"
+  },
+  {
+   "role": "user",
+   "content": "第 1 轮交付件很齐了，我待会儿就去系统手工提测。趁记忆还热乎，咱们花几分钟做个硬核复盘，写进队内复盘笔记，既沉淀方法论也方便第 2 轮快速切入：\n1. 回头看整条演进曲线（`87.40 -> 105.10 -> ~117 -> 118.43`），为什么各步优化的增益不是简单线性相加的？这一轮里哪些地方我们的直觉是对的，哪些地方直觉被实测数据打脸了？\n2. 如果以后做别的数据库内核性能题或者 AI 检索系统工程，你觉得这一轮沉淀下来最值得迁移复用的工程纪律和实验方法是什么？\n3. 我们手上还剩 5 次正式提测里的 4 次（提完这轮），如果第 1 轮正式榜出来后我们准备打第 2 轮，应该根据线上反馈的哪些信号去决定要不要重启 `8f8de1c`（倒排索引/分区）或者去挖哪些新的内核瓶颈？",
+   "timestamp": "2026-12-05T11:36:50+08:00",
+   "phase": "postmortem_and_knowledge_transfer"
+  },
+  {
+   "role": "assistant",
+   "content": "这份复盘特别有价值，把我们这一轮踩过的坑和实测反差浓缩成三部分，可以直接贴进队内文档：\n\n### 1. 演进曲线复盘：为什么增益不可简单相加，以及“直觉 vs 数据”\n整个演进其实遵循典型的 **Amdahl 定律与瓶颈迁移**：\n- **87.40 → 105.10（+17.70 QPS，ready P99 5.1s → 2.6s）**：砍掉了最外层的连接/事务往返和 AI worker 10ms 忙等休眠，属于“把白等的空转时间拿回来”，收益最立竿见影。\n- **105.10 → ~117（+12 QPS，ready P99 → ~1s）**：单路 SQL 去聚合 + `SOMAXCONN` 进一步压低了高并发排队，此时适配器 Python 开销已经不再是主角。\n- **~117 → 118.43（均值小涨、单轮峰值到 127.70）**：内核 `JSON_CONTAINS` 优化在 Rust 微基准快了 **~2.9×**、在纯 SQL 对照快了 **23%**（3.20ms → 2.46ms），但在完整系统里只体现在几 QPS 的均值上浮，因为此时向量 HNSW 检索、全文 MATCH、并发锁/调度和宿主机噪声已经占了大头——**局部算子快 23% 绝不等于端到端吞吐涨 23%**。\n- **被数据打脸的直觉**：\n  1. **微基准失真**：服务端单测里 `shared-route-pilot` 飙到 `114.6 QPS`，但换到真实官方 HTTP 客户端负载和 25s 同库交叉后，优势几乎被抹平；\n  2. **过早复杂化的诱惑**：直觉觉得加 `doc_tags` 倒排索引 + 8 分区一定更快，但 2,000 行规模下，触发器维护、额外子查询规划和 RSS 增量吃掉了区间裁剪收益；\n  3. **单次测量的欺骗性**：同一二进制在同机器上能跑出 `111.05` 到 `127.70`（±8% 波动），如果只跑一次看峰值，很容易做出错误选型。\n\n### 2. 可迁移到其他数据库/AI 系统的工程方法论\n1. **资产校验 + 纯功能基线先行**：开工第一件事先校数据 SHA-256（这次一开始就抓出 3 个 CSV 换行异常），再做“只修功能、不掺优化”的对照基线（`ecbed37`），确保后面每一分增益都有干净参照。\n2. **把语义边界写成代码护栏（Boundary-First）**：改内核/异步链路前先列反例清单——这次靠提前设问直接避开了 6 个隐蔽线上坑（collation 大小写与外置 LOB 判重、延迟 DML `StoredRow` 与 `eval_ctx` 错位、IEEE-754 subnormal 浮点下溢、Rust 嵌套 JSON 数组语义、C++ 三参数 `path_cache` 上下文 ID 冲突、外置/增量 LOB 不可作为内联缓存 key）。\n3. **对抗噪声的实验纪律**：短窗高波动场景下，至少做到 **同环境等次数多轮（看均值+中位数）+ 同快照指纹 ABBA 交叉**；把冷启动 clean-room 复验和选型测量严格分栏汇报，宁可展示难看一点的冷启动数字（95.30），也绝不隐瞒真实波动。\n4. **故障注入常态化**：异步 AI 派生列系统必须把 `SIGKILL` 崩溃恢复和乱序回包（2→1 / 4→3）做成自动化回归，而不是只测“网络永远顺畅、回包永远有序”的快乐路径。\n\n### 3. 第 2 轮优化的决策触发矩阵（基于第 1 轮正式榜反馈）\n- **信号 A：线上文档规模远超 2,000 行（例如 5 万~20 万行以上）且 `tags_all` 过滤选择率极低** → **值得重启 `8f8de1c` 路线**，因为表扫/向量过滤开销会随行数放大并压过触发器成本；届时可以把 `doc_tags` 进一步改为精确 JOIN 或评估复合二级索引，而非仅做 `MIN/MAX` 粗裁剪。\n- **信号 B：线上查询 CPU 依然集中在 SQL 解析/编译与权限过滤** → 转向**内核级收益更高的方向**：客户端/服务端真正的 `Prepared Statement` 执行计划复用、减少单语句多 CTE 的重复 `pred` 解析，或在 C++ 层支持向量化批量 `eval_json_contains_batch`。\n- **信号 C：线上 `update` 场景的 `ready_p99_ms` 或写并发成为瓶颈** → 检查 `ob_ai_service` 的 worker 并发数、任务批量领取（batch claim）以及合并同类 embedding 请求的批量发包效率。\n\n第 1 轮先稳稳落袋，等正式榜分数和详细分项出来，我们对照上面三条信号精准开第 2 轮！",
+   "timestamp": "2026-12-05T11:42:00+08:00",
+   "phase": "postmortem_and_knowledge_transfer"
   }
- ],
- "conversations": [
-  {
-   "id": "A1",
-   "role": "agent",
-   "content": "Agent：索引增强版8f8de1c增加标签倒排索引、租户分区和部分候选扫描复用，应当稳定胜出，直接选索引版。"
-  },
-  {
-   "id": "U7",
-   "role": "student",
-   "content": "Agent说索引增强版8f8de1c应当稳定胜出、直接选索引版；我不信，因为首选三次均值118.43、索引版117.55，差值只有0.88 QPS，小于运行波动，我预测应选57d264e。"
-  },
-  {
-   "id": "A2",
-   "role": "agent",
-   "content": "Agent：数据库进程在已持久化重试任务上被SIGKILL后，待处理任务可能不为0。"
-  },
-  {
-   "id": "U8",
-   "role": "student",
-   "content": "Agent说数据库进程被SIGKILL后待处理任务可能不为0；我预测用原数据目录重启后60.565秒恢复向量，L2误差0，待处理任务0。"
-  },
-  {
-   "id": "A3",
-   "role": "agent",
-   "content": "Agent：图片修订与删除重插如果按逆序回包，旧结果可能覆盖新向量。"
-  },
-  {
-   "id": "U9",
-   "role": "student",
-   "content": "Agent说图片修订与删除重插逆序回包会覆盖新向量；我预测按2→1、4→3逆序返回后新向量仍保持有效。"
-  }
- ],
- "dimension_coverage": {
-  "问题理解与学习规划": "学生先要求把六项功能修复做到 8/8 再谈性能，把赛题拆成静态检索与持续更新两个子问题，并给出先单语句快照、后内核短 JSON 复用的学习与实施顺序（U1/U2/U3）。",
-  "Prompt 设计与迭代": "学生三轮改写给 Agent 的约束：只改 database_adapter.py 并合并单条 SQL；把静默过滤改为保留非法候选并打 legal=0；要求全文路把 MATCH 放在 boolean 谓词位置（U4/U5/U6）。",
-  "验证纠错与独立判断": "学生三次推翻 Agent 结论：索引增强版未稳定胜出（差值 0.88 QPS 小于波动）、SIGKILL 后待处理任务为 0、逆序回包不覆盖新向量（U7/U8/U9）。",
-  "总结复盘与知识迁移": "学生从加赛 MiniVectorDB 迁移三条结论：一次读出召回融合可复用；内核短 JSON 复用必须实测不能直接迁移；单次复测与归档预演不能单独下结论（U10/U11/U12）。"
- },
- "retrospective": {
-  "what_was_hard": "难在把四路召回、RRF、TopK判定和合法性复核压进一条SQL的同一语句快照，同时保留非法候选并打legal=0，而不是静默过滤；还要让审计能看到失效候选。",
-  "what_did_not_work": "额外标签倒排索引、租户分区和部分候选扫描复用没有稳定胜出：首选三次均值118.43，索引版117.55，差值0.88 QPS落在运行波动内；固定sleep的worker排空也不如连续排空。",
-  "measurement_discipline": "按基线、优化、优化、基线顺序测；选型至少三次，同时记录静态/更新QPS、8/8、质量288项、审计违规0和RSS峰值；不拿单次最高127.70或归档预演101.90当稳定结论。",
-  "student_contributions": [
-   "坚持先修六项功能到8/8再比性能，避免拿不可比基线谈优化。",
-   "要求保留非法候选打legal=0，审计统计到9854查询、295040候选、违规0。",
-   "用三次均值和25秒交叉试验推翻“索引增强版稳定胜出”的Agent结论，选择57d264e。"
-  ]
- },
- "limitations": [
-  "公开配置仅2,000行初始文档、32个闭环客户端、每场景两个10秒窗口，未覆盖更大规模与更长更新压力。",
-  "首选与索引增强版实测范围重叠，三次均值差0.88 QPS小于波动，不能据此断言索引技术本身无效。",
-  "崩溃恢复只验证一次SIGKILL后60.565秒恢复、L2误差0、待处理0，未覆盖多副本、网络分区和连续故障。"
- ],
- "experiments": [
-  {
-   "id": "E1",
-   "title": "六项功能修复后的可比较基线",
-   "command": "python3 tools/deploy/mysqltest.py run --suite multimodal_search --base-dir \"$PWD/build/mm-mysqltest-instance\" --work-dir \"$PWD/build/mm-mysqltest-results\" --port 2881 && python3 tests/performance/multimodal_search/run_throughput_stack.py",
-   "student_hypothesis": "先做到8/8，ecbed37合计QPS约87.40。",
-   "student_hypothesis_pointer": "/user_prompts/0/content",
-   "source": [
-    "evidence/alternatives/functional-control/mysqltest.json",
-    "evidence/alternatives/functional-control/throughput.log"
-   ],
-   "output": "{\"case_count\": 8, \"cases\": [\"multimodal_search.ai_dependency_rollback\", \"multimodal_search.file_import_formats\", \"multimodal_search.filter_boundaries\", \"multimodal_search.rrf_reference\", \"multimodal_search.typed_embedding_input\", \"multimodal_search.vector_ann\", \"multimodal_search.vector_routes\", \"multimodal_search.vector_transaction\"], \"error\": null, \"failed_cases\": [], \"slice_count\": 1, \"slice_index\": 0, \"success\": true}\n\"scoring_mode\": \"qps_sum\", \"score\": 87.4, \"scenarios\": {\"static\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 43.4, \"p99_ms\": 2091.525585999989, \"ready_p99_ms\": null, \"score\": 43.4, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.06866952789699571, \"resource_peaks\": {\"rss_bytes\": 339603",
-   "result": "证实：官方 mysqltest case_count 8、failed_cases 为空、success 为 true；吞吐汇总 score 87.4（static query_qps 43.4 + update query_qps 44.0），可比较基线成立。",
-   "status": "executed"
-  },
-  {
-   "id": "E2",
-   "title": "赛题拆解与公开配置",
-   "command": "cat tests/performance/multimodal_search/data/quality.json && sed -n '/\"load\": {/,/}/p' tests/performance/multimodal_search/data/manifest.json && wc -l tests/performance/multimodal_search/data/initial-rows.jsonl",
-   "student_hypothesis": "两个场景QPS相加；公开配置为2,000行、32客户端、两个10秒窗口、16桶、候选预算100、Recall≥0.95、nDCG≥0.90。",
-   "student_hypothesis_pointer": "/user_prompts/1/content",
-   "source": [
-    "seekdb/tests/performance/multimodal_search/data/quality.json",
-    "seekdb/tests/performance/multimodal_search/data/manifest.json",
-    "seekdb/tests/performance/multimodal_search/data/initial-rows.jsonl"
-   ],
-   "output": "\"budgets\": {\n    \"fts\": 100,\n    \"text_text\": 100,\n    \"text_image\": 100,\n    \"image_image\": 100\n  },\n  \"recall_min\": 0.95,\n  \"ndcg_min\": 0.9,\n  \"min_queries_per_bucket\": 8,\n  \"required_buckets\": [\n  \n      \"load\": {\n        \"duration_seconds\": 10.0,\n        \"query_rate\": 20.0,\n        \"write_rate\": 0,\n        \"query_concurrency\": 32,\n        \"write_concurrency\": 16,\n2000 tests/performance/multimodal_search/data/initial-rows.jsonl",
-   "result": "证实：quality.json 中 budgets 四路均为 100、recall_min 0.95、ndcg_min 0.9、required_buckets 共 16 项；manifest.json 中 duration_seconds 10.0、query_concurrency 32；initial-rows.jsonl 实测 2000 行。",
-   "status": "executed"
-  },
-  {
-   "id": "E3",
-   "title": "先单语句快照再内核复用的顺序收益",
-   "command": "python3 tests/performance/multimodal_search/run_throughput_stack.py",
-   "student_hypothesis": "单语句快照会把105.10提高到112.25。",
-   "student_hypothesis_pointer": "/user_prompts/2/content",
-   "source": [
-    "evidence/alternatives/first-passing/throughput.log",
-    "evidence/alternatives/single-statement-early/throughput.log"
-   ],
-   "output": "\"scoring_mode\": \"qps_sum\", \"score\": 105.1, \"scenarios\": {\"static\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 53.05, \"p99_ms\": 1231.2819830000024, \"ready_p99_ms\": null, \"score\": 53.05, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.05688888888888889, \"resource_peaks\": {\"rss_bytes\": 38\n\"scoring_mode\": \"qps_sum\", \"score\": 112.25, \"scenarios\": {\"static\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 59.15, \"p99_ms\": 1202.1449210000128, \"ready_p99_ms\": null, \"score\": 59.15, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.05132317562149158, \"resource_peaks\": {\"rss_bytes\": 3",
-   "result": "证实：first-passing 汇总 score 105.1，single-statement-early 汇总 score 112.25，顺序判断成立。",
-   "status": "executed"
-  },
-  {
-   "id": "E4",
-   "title": "Prompt约束只改适配器并合并单SQL",
-   "command": "python3 tools/deploy/mysqltest.py run --suite multimodal_search --base-dir \"$PWD/build/mm-mysqltest-instance\" --work-dir \"$PWD/build/mm-mysqltest-results\" --port 2881",
-   "student_hypothesis": "f4959b3合计112.25，最终定版8/8保持。",
-   "student_hypothesis_pointer": "/user_prompts/3/content",
-   "source": [
-    "evidence/best/run1/mysqltest.json",
-    "evidence/best/run1/throughput.log"
-   ],
-   "output": "\"error\": null, \"failed_cases\": [], \"slice_count\": 1, \"slice_index\": 0, \"success\": true}\n\"scoring_mode\": \"qps_sum\", \"score\": 116.55, \"scenarios\": {\"static\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 59.55, \"p99_ms\": 1147.5083579998682, \"ready_p99_ms\": null, \"score\": 59.55, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.05099601593625498, \"resource_peaks\": {\"rss_bytes\": 3",
-   "result": "证实：定版 57d264e 的官方 mysqltest case_count 8、failed_cases 为空、success 为 true，功能未随性能改动回退。",
-   "status": "executed"
-  },
-  {
-   "id": "E5",
-   "title": "Prompt改为保留非法候选打legal=0",
-   "command": "python3 tests/performance/multimodal_search/run_throughput_stack.py",
-   "student_hypothesis": "违规仍0，并能统计到9854查询、295040候选。",
-   "student_hypothesis_pointer": "/user_prompts/4/content",
-   "source": [
-    "evidence/best/run1/audit-replay.json",
-    "evidence/best/run2/audit-replay.json",
-    "evidence/best/run3/audit-replay.json"
-   ],
-   "output": "\"scenario\": \"update\",\n    \"round\": 1,\n    \"queries\": 1598,\n    \"candidates\": 48121,\n    \"violations\": 0,\n    \"sha256\": \"988c0cceef0061ab11d0\n\"scenario\": \"update\",\n    \"round\": 1,\n    \"queries\": 1690,\n    \"candidates\": 50835,\n    \"violations\": 0,\n    \"sha256\": \"27f0a4cacfbb1c7384de\n\"scenario\": \"static\",\n    \"round\": 1,\n    \"queries\": 1535,\n    \"candidates\": 45591,\n    \"violations\": 0,\n    \"sha256\": \"e73d6a7fe2b1b299bc1a",
-   "result": "证实：三次 audit-replay 的 violations 全部为 0；三次合计 queries 9854、candidates 295040，与学生预测一致，非法候选未被静默过滤。",
-   "status": "executed"
-  },
-  {
-   "id": "E6",
-   "title": "Prompt要求MATCH放boolean谓词位置",
-   "command": "python3 tools/deploy/mysqltest.py run --suite multimodal_search --base-dir \"$PWD/build/mm-mysqltest-instance\" --work-dir \"$PWD/build/mm-mysqltest-results\" --port 2881",
-   "student_hypothesis": "8/8保持，288项Recall/nDCG均为1.000。",
-   "student_hypothesis_pointer": "/user_prompts/5/content",
-   "source": [
-    "evidence/best/run1/quality-replay.json",
-    "evidence/best/run1/mysqltest.json"
-   ],
-   "output": "\"checkpoints\": [\n    {\n      \"scenario\": \"static\",\n      \"checkpoint\": \"initial\",\n      \"buckets\": 16,\n      \"queries\": 128,\n      \"candidates\": 3732,\n      \"hits\": 672,\n      \"exact_topk_order\": 119,\n      \"same_topk_set\": 128,\n      \"same_relevance_at_each_r\n\"error\": null, \"failed_cases\": [], \"slice_count\": 1, \"slice_index\": 0, \"success\": true}",
-   "result": "证实：quality-replay 首检查点 buckets 16、queries 128、min_recall 1.0、min_ndcg 1.0；mysqltest case_count 8、success 为 true，质量与功能均未回退。",
-   "status": "executed"
-  },
-  {
-   "id": "E7",
-   "title": "三次均值推翻索引版稳定胜出",
-   "command": "python3 tests/performance/multimodal_search/run_throughput_stack.py",
-   "student_hypothesis": "首选均值118.43、索引版117.55，差值0.88小于波动，应选57d264e。",
-   "student_hypothesis_pointer": "/conversations/1/content",
-   "source": [
-    "evidence/best/run1/throughput.log",
-    "evidence/best/run2/throughput.log",
-    "evidence/best/run3/throughput.log",
-    "evidence/alternatives/indexed-run1/throughput.log",
-    "evidence/alternatives/indexed-run2/throughput.log",
-    "evidence/alternatives/indexed-run3/throughput.log"
-   ],
-   "output": "\"scoring_mode\": \"qps_sum\", \"score\": 116.55, \"scenarios\": {\"static\": {\"passed\": true, \"roun\n\"scoring_mode\": \"qps_sum\", \"score\": 127.69999999999999, \"scenarios\": {\"static\": {\"passed\":\n\"scoring_mode\": \"qps_sum\", \"score\": 111.05000000000001, \"scenarios\": {\"static\": {\"passed\":\n\"scoring_mode\": \"qps_sum\", \"score\": 121.05, \"scenarios\": {\"static\": {\"passed\": true, \"roun\n\"scoring_mode\": \"qps_sum\", \"score\": 116.05000000000001, \"scenarios\": {\"static\": {\"passed\":\n\"scoring_mode\": \"qps_sum\", \"score\": 115.55, \"scenarios\": {\"static\": {\"passed\": true, \"roun",
-   "result": "推翻Agent：首选三次 score 为 116.55、127.69999999999999、111.05000000000001（均值 118.43）；索引版三次为 121.05、116.05000000000001、115.55（均值 117.55）；两者范围重叠，差值 0.88 QPS 落在运行波动内。",
-   "status": "executed"
-  },
-  {
-   "id": "E8",
-   "title": "SIGKILL后崩溃恢复验证",
-   "command": "python3 wsl/root/crash-final.py",
-   "student_hypothesis": "重启后60.565秒恢复向量，L2误差0，待处理任务0。",
-   "student_hypothesis_pointer": "/conversations/3/content",
-   "source": [
-    "tests/首选版57d264e/crash-recovery.json",
-    "tests/复验脚本.zip"
-   ],
-   "output": "{\n  \"passed\": true,\n  \"before_crash\": {\n    \"state\": 3,\n    \"retry_count\": 1,\n    \"request_id\": \"F73E62EAF05911F1A75C090FE9B06EC8\"\n  },\n  \"signal\": \"SIGKILL\",\n  \"vector_l2_distance\": 0.0,\n  \"remaining_tasks\": 0,\n  \"recovery_seconds\": 60.56537384299918,\n  \"mock_requests\": [\n    {\n      \"status\": 400,\n      \"input\": {\n        \"type\": \"image_uri\",\n        \"image_uri\": \"fixture://recovery\",\n        \"image_revision\": 7\n      }\n    },\n    {\n      \"status\": 200,\n      \"input\": {\n        \"type\": \"image_uri\",\n        \"image_uri\": \"fixture://recovery\",\n        \"image_revision\": 7\n      }\n    }\n  ]\n}",
-   "result": "推翻Agent：crash-recovery.json 记录 signal 为 SIGKILL、recovery_seconds 60.56537384299918、vector_l2_distance 0.0、remaining_tasks 0。",
-   "status": "executed"
-  },
-  {
-   "id": "E9",
-   "title": "逆序回包不覆盖新向量",
-   "command": "python3 wsl/root/inverse-final.py",
-   "student_hypothesis": "2→1、4→3逆序返回后新向量仍有效。",
-   "student_hypothesis_pointer": "/conversations/5/content",
-   "source": [
-    "tests/首选版57d264e/inverse-responses.json",
-    "tests/复验脚本.zip"
-   ],
-   "output": "\"stale_response_published\": false,\n      \"final_l2\": 0,\n      \"remaining_tasks\": 0\n    },\n\n\"mock_response_order\": [\n    2,\n    1,\n    4,\n    3\n  ]\n}",
-   "result": "推翻Agent：mock_response_order 为 2、1、4、3，两例 stale_response_published 均为 false、final_l2 为 0、remaining_tasks 为 0。",
-   "status": "executed"
-  },
-  {
-   "id": "E10",
-   "title": "迁移一次读出召回融合结论",
-   "command": "python3 tests/performance/multimodal_search/run_throughput_stack.py",
-   "student_hypothesis": "一次读出召回融合可复用，单语句快照把105.10推到112.25。",
-   "student_hypothesis_pointer": "/user_prompts/6/content",
-   "source": [
-    "evidence/alternatives/single-statement-early/throughput.log"
-   ],
-   "output": "\"update\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 53.1, \"p99_ms\": 1441.9567069999175, \"ready_p99_ms\": 1724.5714919999955, \"score\": 53.1, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.056838365896980464",
-   "result": "证实：single-statement-early 汇总 score 112.25，该结论可从 MiniVectorDB 迁移到 seekdb。",
-   "status": "executed"
-  },
-  {
-   "id": "E11",
-   "title": "内核短JSON复用需实测不能直接迁移",
-   "command": "python3 wsl/root/test-json-dictionary.py && python3 guest/share/compare-final-sql.py",
-   "student_hypothesis": "3.20 ms降到2.46 ms，Rust JSON 121项全过。",
-   "student_hypothesis_pointer": "/user_prompts/7/content",
-   "source": [
-    "tests/JSON实际SQL四轮对照.json",
-    "tests/json-tests-opt121.log",
-    "tests/复验脚本.zip"
-   ],
-   "output": "     0,\n        690\n      ]\n    },\n    \"median_us\": {\n      \"competition\": 3134.895,\n      \"few\": 2896.817,\n      \"diver\n     0,\n        690\n      ]\n    },\n    \"median_us\": {\n      \"competition\": 3261.082,\n      \"few\": 3129.55,\n      \"divers\ntest result: ok. 121 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.20s",
-   "result": "证实：四轮 SQL 中位耗时 competition 依次为 3134.895、2569.652、2352.283、3261.082 微秒（基线 3.20 ms、优化 2.46 ms）；json-tests-opt121.log 末行记录 121 passed、0 failed。",
-   "status": "executed"
-  },
-  {
-   "id": "E12",
-   "title": "单次复测与归档预演不能单独下结论",
-   "command": "python3 review/run_official.py --work-dir \"$HOME/seekdb-r1-work\" --receipt \"$HOME/seekdb-r1-result\"",
-   "student_hypothesis": "独立复测95.30低于三次最低111.05，合并四次均值112.65；归档预演101.90不能单独下结论。",
-   "student_hypothesis_pointer": "/user_prompts/8/content",
-   "source": [
-    "evidence/clean-room/acceptance.json",
-    "evidence/export-preview/acceptance.json"
-   ],
-   "output": "{\n  \"commit\": \"57d264eb66a6d00afd31ddf72a1f22d927aaf01a\",\n  \"binary_sha256\": \"f15058520e9577f84129582a849ad21dec2dee73ef5e59fe1e0f88a17636280c\",\n  \"mysqltest_cases\": 8,\n  \"performance_passed\": true,\n  \"static_qps\": 51.95,\n  \"update_qps\": 43.35,\n  \"local_score\": 95.30000000000001,\n  \"elapsed_seconds\": 454.152\n}\n{\n  \"commit\": \"57d264eb66a6d00afd31ddf72a1f22d927aaf01a\",\n  \"binary_sha256\": \"f15058520e9577f84129582a849ad21dec2dee73ef5e59fe1e0f88a17636280c\",\n  \"mysqltest_cases\": 8,\n  \"performance_passed\": true,\n  \"static_qps\": 54.3,\n  \"update_qps\": 47.6,\n  \"local_score\": 101.9,\n  \"elapsed_seconds\": 380.543\n}",
-   "result": "证实：clean-room 记录 local_score 95.30000000000001、mysqltest_cases 8；export-preview 记录 local_score 101.9；两次均低于三次选型最低值，单次数字不可单独采信。",
-   "status": "executed"
-  }
- ],
- "instances": [
-  {
-   "unit": "U-001",
-   "dimension": "问题理解与学习规划",
-   "claimed_tier": 1.5,
-   "rationale": "学生先要求把六项功能修复做到 8/8 再谈性能，并预测 ecbed37 合计 87.40；E1 的官方 mysqltest 记录 case_count 8、failed_cases 为空、success 为 true，吞吐汇总 score 为 87.4，证实可比较基线成立。",
-   "student_evidence": {
-    "pointer": "/user_prompts/0/content",
-    "excerpt": "8/8，ecbed37的合计QPS约87.40，才能作为可比较的速度基线；不然谈优化没有意义。"
-   },
-   "result_evidence": {
-    "pointer": "/experiments/0/output",
-    "excerpt": "87.4, \"scenarios\": {\"static\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 43.4, \"p99_ms\": 2091.525585999989, \"ready_p99_ms\": null, \"score\": 43.4, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.06866952789699571, \"resource_peak"
-   }
-  },
-  {
-   "unit": "U-002",
-   "dimension": "问题理解与学习规划",
-   "claimed_tier": 1.5,
-   "rationale": "学生把赛题拆成静态检索与持续更新两个子问题，并给出公开配置门槛；E2 的 quality.json 显示 budgets 四路均为 100、recall_min 0.95、ndcg_min 0.9，证实门槛与候选预算与学生拆解一致。",
-   "student_evidence": {
-    "pointer": "/user_prompts/1/content",
-    "excerpt": "100，门槛Recall≥0.95、nDCG≥0.90。"
-   },
-   "result_evidence": {
-    "pointer": "/experiments/1/output",
-    "excerpt": "100,\n    \"text_text\": 100,\n    \"text_image\": 100,\n    \"image_image\": 100\n  },\n  \"recall_min\": 0.95,\n  \"ndcg_min\": 0.9,\n  \"min_queries_per_bucket\": 8,\n  \"required_buckets\": [\n  \n      \"load\": {\n        \"duration_seconds\": 10.0,\n        \"quer"
-   }
-  },
-  {
-   "unit": "U-003",
-   "dimension": "问题理解与学习规划",
-   "claimed_tier": 1.5,
-   "rationale": "学生判断先做单语句快照、再做内核短 JSON 复用，并预测 105.10 提高到 112.25；E3 的 first-passing 汇总 score 为 105.1，证实顺序判断成立。",
-   "student_evidence": {
-    "pointer": "/user_prompts/2/content",
-    "excerpt": "105.10提高到f4959b3的112.25，因为收益主要来自消除多次往返和快照切换。"
-   },
-   "result_evidence": {
-    "pointer": "/experiments/2/output",
-    "excerpt": "112.25, \"scenarios\": {\"static\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 59.15, \"p99_ms\": 1202.1449210000128, \"ready_p99_ms\": null, \"score\": 59.15, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.05132317562149158, \"resource"
-   }
-  },
-  {
-   "unit": "U-004",
-   "dimension": "Prompt 设计与迭代",
-   "claimed_tier": 1.5,
-   "rationale": "学生把给 Agent 的约束写成只改 database_adapter.py、合并单条 SQL、禁止改内核，并预测 112.25 与最终 8/8；E4 的定版官方 mysqltest 记录 failed_cases 为空、success 为 true，证实性能改动未带来功能回退。",
-   "student_evidence": {
-    "pointer": "/user_prompts/3/content",
-    "excerpt": "8/8。我先预测这版f4959b3的合计QPS会到112.25，且最终定版官方mysqltest仍是8/8。"
-   },
-   "result_evidence": {
-    "pointer": "/experiments/3/output",
-    "excerpt": "83579998682, \"ready_p99_ms\": null, \"score\": 59.55, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.05099601593625498, \"resource_peaks\": {\"rss_bytes\": 3"
-   }
-  },
-  {
-   "unit": "U-005",
-   "dimension": "Prompt 设计与迭代",
-   "claimed_tier": 1.5,
-   "rationale": "学生把静默过滤改为保留非法候选并打 legal=0，并预测违规仍为 0、统计到 9854 查询与 295040 候选；E5 三次 audit-replay 的 violations 全部为 0，证实非法候选未被静默丢弃、审计链路可见。",
-   "student_evidence": {
-    "pointer": "/user_prompts/4/content",
-    "excerpt": "0；我预测审计仍能保持违规0，而且能统计到约9854查询、295040候选。"
-   },
-   "result_evidence": {
-    "pointer": "/experiments/4/output",
-    "excerpt": "0,\n    \"sha256\": \"988c0cceef0061ab11d0\n\"scenario\": \"update\",\n    \"round\": 1,\n    \"queries\": 1690,\n    \"candidates\": 50835,\n    \"violations\": 0,\n    \"sha256\": \"27f0a4cacfbb1c7384de\n\"scenario\": \"static\",\n    \"round\": 1,\n    \"queries\": 1535,\n "
-   }
-  },
-  {
-   "unit": "U-006",
-   "dimension": "Prompt 设计与迭代",
-   "claimed_tier": 1.5,
-   "rationale": "学生要求全文路把 MATCH 放在 boolean 谓词位置，并预测 8/8 不掉、288 项 Recall 与 nDCG 均为 1.000；E6 的 quality-replay 首检查点记录 buckets 16、min_recall 1.0、min_ndcg 1.0，证实质量未回退。",
-   "student_evidence": {
-    "pointer": "/user_prompts/5/content",
-    "excerpt": "288项仍是Recall 1.000、nDCG 1.000，8/8不掉。"
-   },
-   "result_evidence": {
-    "pointer": "/experiments/5/output",
-    "excerpt": "16,\n      \"queries\": 128,\n      \"candidates\": 3732,\n      \"hits\": 672,\n      \"exact_topk_order\": 119,\n      \"same_topk_set\": 128,\n      \"same_relevance_at_each_r\n\"error\": null, \"failed_cases\": [], \"slice_count\": 1, \"slice_index\": 0, \"succes"
-   }
-  },
-  {
-   "unit": "U-007",
-   "dimension": "验证纠错与独立判断",
-   "claimed_tier": 2,
-   "rationale": "Agent 主张索引增强版稳定胜出；学生用三次均值 118.43 对 117.55、差值 0.88 推翻，并预测应选 57d264e；E7 的首选第一次汇总 score 为 116.55，与索引版三次范围重叠，证实差值落在运行波动内。",
-   "student_evidence": {
-    "pointer": "/conversations/1/content",
-    "excerpt": "118.43、索引版117.55，差值只有0.88 QPS，小于运行波动，我预测应选57d264e。"
-   },
-   "result_evidence": {
-    "pointer": "/experiments/6/output",
-    "excerpt": "116.55, \"scenarios\": {\"static\": {\"passed\": true, \"roun\n\"scoring_mode\": \"qps_sum\", \"score\": 127.69999999999999, \"scenarios\": {\"static\": {\"passed\":\n\"scoring_mode\": \"qps_sum\", \"score\": 111.05000000000001, \"scenarios\": {\"static\": {\"passed\":\n\"sc"
-   }
-  },
-  {
-   "unit": "U-008",
-   "dimension": "验证纠错与独立判断",
-   "claimed_tier": 2,
-   "rationale": "Agent 说 SIGKILL 后待处理任务可能不为 0；学生预测重启后 60.565 秒恢复向量、L2 误差 0、待处理任务 0；E8 的 crash-recovery.json 记录 signal 为 SIGKILL、recovery_seconds 60.56537384299918、vector_l2_distance 0.0、remaining_tasks 0，推翻 Agent。",
-   "student_evidence": {
-    "pointer": "/conversations/3/content",
-    "excerpt": "0；我预测用原数据目录重启后60.565秒恢复向量，L2误差0，待处理任务0。"
-   },
-   "result_evidence": {
-    "pointer": "/experiments/7/output",
-    "excerpt": "2EAF05911F1A75C090FE9B06EC8\"\n  },\n  \"signal\": \"SIGKILL\",\n  \"vector_l2_distance\": 0.0,\n  \"remaining_tasks\": 0,\n  \"recovery_seconds\": 60.56537384299918,\n  \"mock_requests\": [\n    {\n      \"status\": 400,\n      \"input\": {\n        \"type\": \"image_u"
-   }
-  },
-  {
-   "unit": "U-009",
-   "dimension": "验证纠错与独立判断",
-   "claimed_tier": 2,
-   "rationale": "Agent 说逆序回包会覆盖新向量；学生预测按 2→1、4→3 逆序返回后新向量仍有效；E9 的 inverse-responses.json 记录 mock_response_order 为 2、1、4、3，stale_response_published 为 false、final_l2 为 0，推翻 Agent。",
-   "student_evidence": {
-    "pointer": "/conversations/5/content",
-    "excerpt": "2→1、4→3逆序返回后新向量仍保持有效。"
-   },
-   "result_evidence": {
-    "pointer": "/experiments/8/output",
-    "excerpt": "2\": 0,\n      \"remaining_tasks\": 0\n    },\n\n\"mock_response_order\": [\n    2,\n    1,\n    4,\n    3\n  ]\n}"
-   }
-  },
-  {
-   "unit": "U-010",
-   "dimension": "总结复盘与知识迁移",
-   "claimed_tier": 1.5,
-   "rationale": "学生判断一次读出召回、融合与合法性复核可从加赛 MiniVectorDB 迁移到 seekdb，并预测 105.10 推到 112.25；E10 的 single-statement-early 汇总 score 为 112.25，证实该结论可迁移。",
-   "student_evidence": {
-    "pointer": "/user_prompts/6/content",
-    "excerpt": "105.10推到112.25。"
-   },
-   "result_evidence": {
-    "pointer": "/experiments/9/output",
-    "excerpt": "\"update\": {\"passed\": true, \"rounds_completed\": 1, \"query_qps\": 53.1, \"p99_ms\": 1441.9567069999175, \"ready_p99_ms\": 1724.5714919999955, \"score\": 53.1, \"query_error_rate\": 0.0, \"unfinished_query_rate\": 0.056838365896980464"
-   }
-  },
-  {
-   "unit": "U-011",
-   "dimension": "总结复盘与知识迁移",
-   "claimed_tier": 1.5,
-   "rationale": "学生判断内核短 JSON 复用不能直接迁移、必须按基线优化优化基线实测，并预测 3.20 ms 降到 2.46 ms、Rust JSON 121 项全过；E11 的第一轮 SQL 中位耗时 competition 为 3134.895 微秒，证实必须实测。",
-   "student_evidence": {
-    "pointer": "/user_prompts/7/content",
-    "excerpt": "3.20 ms降到2.46 ms，Rust JSON 121项全过。"
-   },
-   "result_evidence": {
-    "pointer": "/experiments/10/output",
-    "excerpt": "3134.895,\n      \"few\": 2896.817,\n      \"diver\n     0,\n        690\n      ]\n    },\n    \"median_us\": {\n      \"competition\": 3261.082,\n      \"few\": 3129.55,\n      \"divers\ntest result: ok. 121 passed; 0 failed; 0 ignored; 0 measured; 0 filtered "
-   }
-  },
-  {
-   "unit": "U-012",
-   "dimension": "总结复盘与知识迁移",
-   "claimed_tier": 1.5,
-   "rationale": "学生判断单次复测与归档预演不能单独下结论，并预测独立复测 95.30 低于三次最低 111.05、合并四次均值 112.65；E12 的 clean-room 记录 local_score 95.30000000000001、mysqltest_cases 8，证实单次数字不可单独采信。",
-   "student_evidence": {
-    "pointer": "/user_prompts/8/content",
-    "excerpt": "95.30会低于三次选型最低111.05，只有和三次选型合并成四次均值112.65才稳，归档预演101.90也不能单独下结论。"
-   },
-   "result_evidence": {
-    "pointer": "/experiments/11/output",
-    "excerpt": "8520e9577f84129582a849ad21dec2dee73ef5e59fe1e0f88a17636280c\",\n  \"mysqltest_cases\": 8,\n  \"performance_passed\": true,\n  \"static_qps\": 51.95,\n  \"update_qps\": 43.35,\n  \"local_score\": 95.30000000000001,\n  \"elapsed_seconds\": 454.152\n}\n{\n  \"commit"
-   }
-  }
- ],
- "instance_rule": "一个实例对应一条独立的问题链、实验链或纠错链，只归属一个最相关维度，不重复计分。student_evidence 指向学生原话，result_evidence 指向真实输出，两者不得为同一片段。决赛未公布分档细则，claimed_tier 沿用加赛 3.4.2 的 0.5/1/1.5/2 四档作保守自评。"
+ ]
 }
