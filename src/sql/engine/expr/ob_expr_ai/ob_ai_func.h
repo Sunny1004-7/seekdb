@@ -96,7 +96,7 @@ public:
                        common::ObString &model,
                        common::ObArray<ObString> &contents,
                        common::ObIJsonBase *&config,
-                       common::ObIJsonBase *&body) = 0;
+                       common::ObIJsonBase *&body, bool typed_input = false) = 0;
 private:
   DISALLOW_COPY_AND_ASSIGN(ObAIFuncIEmbed);
 };

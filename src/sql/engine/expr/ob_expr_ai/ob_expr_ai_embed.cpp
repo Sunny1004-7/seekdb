@@ -16,6 +16,7 @@
 
 #define USING_LOG_PREFIX SQL_ENG
 #include "ob_expr_ai_embed.h"
+#include "common/json_type/ob_json_base.h"
 #include "query/ai/ob_ai_endpoint_resolver.h"
 #include "share/rc/ob_server_runtime.h"
 
@@ -26,6 +27,56 @@ namespace oceanbase
 {
 namespace sql 
 {
+namespace
+{
+int read_embedding_input(const ObExpr &arg, ObEvalCtx &ctx, ObIAllocator &allocator,
+                         ObDatum &datum, ObString &input, bool &missing)
+{
+  int ret = OB_SUCCESS;
+  missing = false;
+  if (OB_FAIL(ObTextStringHelper::read_real_string_data(
+          ctx.exec_ctx_, allocator, datum, arg.datum_meta_, arg.obj_meta_.has_lob_header(), input))) {
+  } else if (arg.datum_meta_.type_ != ObJsonType) {
+    if (input.empty()) {
+      ret = OB_INVALID_ARGUMENT;
+      LOG_USER_ERROR(OB_INVALID_ARGUMENT, "ai_embed, input is empty");
+    }
+  } else {
+    ObIJsonBase *object = nullptr;
+    ObIJsonBase *type = nullptr;
+    ObIJsonBase *value = nullptr;
+    ObString field;
+    if (OB_FAIL(ObJsonBaseFactory::get_json_base(&allocator, input, ObJsonInType::JSON_BIN, object))) {
+    } else if (object->json_type() == ObJsonNodeType::J_NULL) {
+      missing = true;
+    } else if (object->json_type() != ObJsonNodeType::J_OBJECT) {
+      ret = OB_INVALID_ARGUMENT;
+    } else if (OB_FAIL(object->get_object_value("type", type))) {
+      if (ret == OB_SEARCH_NOT_FOUND) { ret = OB_INVALID_ARGUMENT; }
+    } else if (type->json_type() != ObJsonNodeType::J_STRING) {
+      ret = OB_INVALID_ARGUMENT;
+    } else {
+      field = ObAIFuncJsonUtils::string_value(type);
+      if (field != "text" && field != "image_uri") {
+        ret = OB_INVALID_ARGUMENT;
+      } else if (OB_FAIL(object->get_object_value(field, value))) {
+        if (ret == OB_SEARCH_NOT_FOUND) {
+          ret = OB_SUCCESS;
+          missing = true;
+        }
+      } else if (value->json_type() == ObJsonNodeType::J_NULL) {
+        missing = true;
+      } else if (value->json_type() != ObJsonNodeType::J_STRING) {
+        ret = OB_INVALID_ARGUMENT;
+      } else {
+        missing = ObAIFuncJsonUtils::string_value(value).empty();
+      }
+    }
+  }
+  return ret;
+}
+} // namespace
+
 ObExprAIEmbed::ObExprAIEmbed(common::ObIAllocator &alloc)
     : ObFuncExprOperator(alloc, 
                         T_FUN_SYS_AI_EMBED, 
@@ -55,7 +106,10 @@ int ObExprAIEmbed::calc_result_typeN(ObExprResType &type,
   } else {
     types_stack[MODEL_IDX].set_calc_type(ObVarcharType);
     types_stack[MODEL_IDX].set_calc_collation_type(CS_TYPE_UTF8MB4_BIN);
-    if (!ob_is_string_type(types_stack[CONTENT_IDX].get_type())) {
+    const ObObjType input_type = types_stack[CONTENT_IDX].get_type();
+    if (input_type == ObJsonType || input_type == ObNullType) {
+      // Keep JSON binary until the provider serializes its request body.
+    } else if (!ob_is_string_type(input_type)) {
       ret = OB_ERR_INVALID_TYPE_FOR_OP;
     } else {
       types_stack[CONTENT_IDX].set_calc_collation_type(CS_TYPE_UTF8MB4_BIN);
@@ -100,11 +154,10 @@ int ObExprAIEmbed::eval_ai_embed(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &re
         ::oceanbase::share::server_service<::oceanbase::query::ObIAiEndpointResolver>();
     ObString model_id = arg_model_id->get_string();
     ObString content;
-    if (OB_FAIL(ObTextStringHelper::read_real_string_data(
-          ctx.exec_ctx_, temp_allocator, *arg_content,
-          expr.args_[CONTENT_IDX]->datum_meta_,
-          expr.args_[CONTENT_IDX]->obj_meta_.has_lob_header(), content))) {
-    } else if (model_id.empty() || content.empty()) {
+    bool missing = false;
+    const ObExpr &input_arg = *expr.args_[CONTENT_IDX];
+    if (OB_FAIL(read_embedding_input(input_arg, ctx, temp_allocator, *arg_content, content, missing))) {
+    } else if (model_id.empty()) {
       ret = OB_INVALID_ARGUMENT;
       LOG_USER_ERROR(OB_INVALID_ARGUMENT, "ai_embed, model id or input is empty");
       res.set_null();
@@ -125,6 +178,8 @@ int ObExprAIEmbed::eval_ai_embed(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &re
       }
     }
     if (OB_FAIL(ret)) {
+    } else if (missing) {
+      res.set_null();
     } else if (OB_FAIL(ObAIFuncUtils::get_ai_func_info(temp_allocator, model_id, info))) {
     } else if (OB_ISNULL(endpoint_resolver)) {
       ret = OB_ERR_UNEXPECTED;
@@ -133,7 +188,7 @@ int ObExprAIEmbed::eval_ai_embed(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &re
     } else {
       ObAIFuncModel model(temp_allocator, *info, *endpoint_info);
       ObString result;
-      if (OB_FAIL(model.call_dense_embedding(content, config, result))) {
+      if (OB_FAIL(model.call_dense_embedding(content, config, result, input_arg.datum_meta_.type_ == ObJsonType))) {
       } else if (OB_FAIL(ObAIFuncUtils::set_string_result(expr, ctx, res, result))) {
       }
     }
@@ -214,13 +269,13 @@ int ObExprAIEmbed::eval_ai_embed_batch(const ObExpr &expr,
         if (model_datums.at(row)->get_string() == model_id
             && row_dimension == dimension) {
           ObString content;
-          if (OB_FAIL(ObTextStringHelper::read_real_string_data(
-                ctx.exec_ctx_, temp_allocator, *content_datums.at(row),
-                expr.args_[CONTENT_IDX]->datum_meta_,
-                expr.args_[CONTENT_IDX]->obj_meta_.has_lob_header(), content))) {
-          } else if (content.empty()) {
-            ret = OB_INVALID_ARGUMENT;
-            LOG_USER_ERROR(OB_INVALID_ARGUMENT, "ai_embed, input is empty");
+          bool missing = false;
+          if (OB_FAIL(read_embedding_input(*expr.args_[CONTENT_IDX], ctx, temp_allocator,
+                                           *content_datums.at(row), content, missing))) {
+          } else if (missing) {
+            processed[row] = true;
+            eval_flags.set(row);
+            result_datums.at(row)->set_null();
           } else if (OB_FAIL(row_indices.push_back(row))) {
           } else if (OB_FAIL(contents.push_back(content))) {
           } else {
@@ -230,6 +285,9 @@ int ObExprAIEmbed::eval_ai_embed_batch(const ObExpr &expr,
       }
     }
 
+    if (OB_SUCC(ret) && row_indices.empty()) {
+      continue;
+    }
     ObAIFuncExprInfo *info = nullptr;
     share::ObAiModelEndpointInfo endpoint_info;
     ObIJsonBase *config = nullptr;
@@ -251,7 +309,8 @@ int ObExprAIEmbed::eval_ai_embed_batch(const ObExpr &expr,
     } else {
       ObAIFuncModel model(temp_allocator, *info, endpoint_info);
       ObArray<ObString> results;
-      if (OB_FAIL(model.call_dense_embedding_vector_v2(contents, config, results))) {
+      if (OB_FAIL(model.call_dense_embedding_vector_v2(contents, config, results,
+                                                       expr.args_[CONTENT_IDX]->datum_meta_.type_ == ObJsonType))) {
       } else if (results.count() != row_indices.count()) {
         ret = OB_INVALID_DATA;
       } else {
