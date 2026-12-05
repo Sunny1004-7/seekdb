@@ -229,43 +229,6 @@ int append_ai_column_literal(ObEvalCtx &eval_ctx,
   return ret;
 }
 
-int append_ai_nullable_column_literal(ObEvalCtx &eval_ctx,
-                                      const ObDMLBaseCtDef &dml_ctdef,
-                                      const ObExprPtrIArray &row,
-                                      const uint64_t column_id,
-                                      char *&buf,
-                                      int64_t &buf_len,
-                                      int64_t &pos,
-                                      ObIAllocator &alloc,
-                                      const ObObjPrintParams &print_params,
-                                      bool &is_null)
-{
-  int ret = OB_SUCCESS;
-  ObExpr *expr = NULL;
-  ObDatum *datum = NULL;
-  ObObj value;
-  is_null = false;
-  if (OB_FAIL(find_ai_row_expr(dml_ctdef, row, column_id, expr))) {
-    LOG_WARN("failed to find nullable AI maintenance expression", K(ret),
-             K(column_id));
-  } else if (OB_ISNULL(expr)) {
-    ret = OB_ERR_UNEXPECTED;
-  } else if (OB_FAIL(expr->eval(eval_ctx, datum))) {
-    LOG_WARN("failed to evaluate nullable AI maintenance expression", K(ret),
-             K(column_id));
-  } else if (OB_ISNULL(datum) || datum->is_null()) {
-    is_null = true;
-  } else if (OB_FAIL(datum->to_obj(value, expr->obj_meta_))) {
-    LOG_WARN("failed to convert nullable AI maintenance datum", K(ret),
-             K(column_id));
-  } else if (OB_FAIL(value.print_sql_literal(buf, buf_len, pos, alloc,
-                                             print_params))) {
-    LOG_WARN("failed to print nullable AI maintenance literal", K(ret),
-             K(column_id));
-  }
-  return ret;
-}
-
 int append_ai_rowkey_predicate(ObTableModifyOp &op,
                                const ObTableSchema &table_schema,
                                const ObDMLBaseCtDef &dml_ctdef,
@@ -601,48 +564,36 @@ int ai_request_datum_to_hex(const ObDatum &datum, char (&request_hex)[33])
   return ret;
 }
 
-int read_ai_request_hex(const ObDMLModifyRowNode &modify_row,
-                        const uint64_t request_column_id,
-                        char (&request_hex)[33])
+// Deferred DML visits a batch after the expression frame has advanced. Both
+// request IDs must come from this particular row's stored datums.
+int get_stored_ai_request(const ObDMLModifyRowNode &row, uint64_t column_id,
+                          bool old, const ObDatum *&value)
 {
   int ret = OB_SUCCESS;
-  const ObDMLBaseCtDef *dml_ctdef = modify_row.dml_ctdef_;
-  ObExpr *request_expr = NULL;
-  const ObChunkDatumStore::StoredRow *stored_row = NULL;
-  int64_t stored_index = -1;
-  if (OB_ISNULL(dml_ctdef)) {
-    ret = OB_INVALID_ARGUMENT;
-    LOG_WARN("AI DML ctdef is null", K(ret));
-  } else if (OB_FAIL(find_ai_row_expr(
-                 *dml_ctdef, dml_ctdef->new_row_, request_column_id,
-                 request_expr))) {
-    LOG_WARN("failed to find AI request expression", K(ret),
-             K(request_column_id));
-  } else if (OB_NOT_NULL(modify_row.new_row_)) {
-    stored_row = modify_row.new_row_;
-    for (int64_t i = 0; stored_index < 0 && i < dml_ctdef->column_ids_.count(); ++i) {
-      if (request_column_id == dml_ctdef->column_ids_.at(i)) {
-        stored_index = i;
-      }
+  const ObDMLBaseCtDef &ctdef = *row.dml_ctdef_;
+  const ObChunkDatumStore::StoredRow *stored = old ? row.old_row_ : row.new_row_;
+  int64_t index = -1;
+  if (stored != nullptr) {
+    for (int64_t i = 0; index < 0 && i < ctdef.column_ids_.count(); ++i) {
+      if (ctdef.column_ids_.at(i) == column_id) { index = i; }
     }
-  } else if (OB_NOT_NULL(modify_row.full_row_)) {
-    stored_row = modify_row.full_row_;
-    for (int64_t i = 0; stored_index < 0 && i < dml_ctdef->full_row_.count(); ++i) {
-      if (request_expr == dml_ctdef->full_row_.at(i)) {
-        stored_index = i;
+  } else if (row.full_row_ != nullptr) {
+    stored = row.full_row_;
+    ObExpr *expr = nullptr;
+    if (OB_FAIL(find_ai_row_expr(ctdef, old ? ctdef.old_row_ : ctdef.new_row_, column_id, expr))) {
+    } else {
+      for (int64_t i = 0; index < 0 && i < ctdef.full_row_.count(); ++i) {
+        if (ctdef.full_row_.at(i) == expr) { index = i; }
       }
     }
   }
-  if (OB_FAIL(ret)) {
-  } else if (OB_ISNULL(stored_row) || stored_index < 0
-             || stored_index >= stored_row->cnt_) {
-    ret = OB_ERR_UNEXPECTED;
-    LOG_WARN("AI request StoredRow position is invalid", K(ret),
-             KP(stored_row), K(stored_index), K(request_column_id));
-  } else if (OB_FAIL(ai_request_datum_to_hex(
-                 stored_row->cells()[stored_index], request_hex))) {
-    LOG_WARN("failed to encode AI request StoredRow datum", K(ret),
-             K(stored_index), K(request_column_id));
+  if (OB_SUCC(ret)) {
+    if (stored == nullptr || index < 0 || index >= stored->cnt_) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("invalid stored AI request column", K(ret), K(column_id), K(old), K(index));
+    } else {
+      value = &stored->cells()[index];
+    }
   }
   return ret;
 }
@@ -2850,12 +2801,12 @@ int process_ai_column_row_impl(ObDMLModifyRowNode &modify_row,
         // prepare_ai_column_row installs a fresh request only for this
         // derivation's changed inputs. A still-pending old request stays valid.
         const uint64_t id = ai_schema->get_request_column_id();
-        ObExpr *before = nullptr;
-        ObExpr *after = nullptr;
-        if (OB_FAIL(find_ai_row_expr(upd_ctdef, upd_ctdef.old_row_, id, before))
-            || OB_FAIL(find_ai_row_expr(upd_ctdef, upd_ctdef.new_row_, id, after))) {
+        const ObDatum *before = nullptr;
+        const ObDatum *after = nullptr;
+        if (OB_FAIL(get_stored_ai_request(modify_row, id, true, before))
+            || OB_FAIL(get_stored_ai_request(modify_row, id, false, after))) {
         } else {
-          ret = ai_input_changed(op->get_eval_ctx(), *before, *after, affected);
+          affected = !ObDatum::binary_equal(*before, *after);
         }
       }
     }
@@ -2881,6 +2832,7 @@ int process_ai_column_row_impl(ObDMLModifyRowNode &modify_row,
   char *new_key_predicate = NULL;
   int64_t new_key_predicate_len = 0;
   int64_t new_key_predicate_pos = 0;
+  const ObDatum *new_request = nullptr;
   char request_hex[33] = {'\0'};
 
   // Batch UPDATE commonly stores one full row instead of separate old/new
@@ -2911,10 +2863,9 @@ int process_ai_column_row_impl(ObDMLModifyRowNode &modify_row,
     } else if (affected_ai_columns.empty()) {
       ret = OB_ERR_UNEXPECTED;
       LOG_WARN("AI DML has no affected columns", K(ret), K(event));
-    } else if (OB_FAIL(read_ai_request_hex(
-                   modify_row,
-                   affected_ai_columns.at(0)->get_request_column_id(),
-                   request_hex))) {
+    } else if (OB_FAIL(get_stored_ai_request(modify_row,
+                   affected_ai_columns.at(0)->get_request_column_id(), false, new_request))
+               || OB_FAIL(ai_request_datum_to_hex(*new_request, request_hex))) {
       LOG_WARN("failed to read AI request id from original DML row", K(ret));
     }
   }
@@ -2927,21 +2878,15 @@ int process_ai_column_row_impl(ObDMLModifyRowNode &modify_row,
       const ObAIColumnSchema *ai_schema = is_delete
           ? base_schema->get_ai_column_schema_by_idx(i)
           : affected_ai_columns.at(i);
-      bool request_is_null = false;
-      char *request_literal = NULL;
-      int64_t request_literal_len = 0;
-      int64_t request_literal_pos = 0;
+      const ObDatum *old_request = nullptr;
+      char old_hex[33] = {};
       if (OB_ISNULL(ai_schema)) {
         ret = OB_ERR_UNEXPECTED;
         LOG_WARN("AI task delete schema is null", K(ret), K(i));
-      } else if (OB_FAIL(append_ai_nullable_column_literal(
-                     op->get_eval_ctx(), *dml_ctdef, *old_row,
-                     ai_schema->get_request_column_id(),
-                     request_literal, request_literal_len,
-                     request_literal_pos, alloc,
-                     op->get_obj_print_params(), request_is_null))) {
-        LOG_WARN("failed to read old AI request id", K(ret), K(i));
-      } else if (!request_is_null) {
+      } else if (OB_FAIL(get_stored_ai_request(modify_row,
+                     ai_schema->get_request_column_id(), true, old_request))) {
+      } else if (!old_request->is_null() && OB_FAIL(ai_request_datum_to_hex(*old_request, old_hex))) {
+      } else if (!old_request->is_null()) {
         if (0 == batch.delete_count_) {
           if (OB_FAIL(databuff_printf(
                   batch.delete_sql_, batch.delete_sql_len_,
@@ -2964,10 +2909,9 @@ int process_ai_column_row_impl(ObDMLModifyRowNode &modify_row,
         if (OB_SUCC(ret) && OB_FAIL(databuff_printf(
                 batch.delete_sql_, batch.delete_sql_len_,
                 batch.delete_sql_pos_, alloc,
-                "(`%s` = %lu AND `%s` = %.*s AND `%s` = %lu)",
+                "(`%s` = %lu AND `%s` = X'%s' AND `%s` = %lu)",
                 AI_TASK_TABLE_ID, base_schema->get_table_id(),
-                AI_TASK_REQUEST_ID,
-                static_cast<int>(request_literal_pos), request_literal,
+                AI_TASK_REQUEST_ID, old_hex,
                 AI_TASK_COLUMN_ID, ai_schema->get_column_id()))) {
           LOG_WARN("failed to append AI task delete predicate", K(ret), K(i));
         } else if (OB_SUCC(ret)) {
