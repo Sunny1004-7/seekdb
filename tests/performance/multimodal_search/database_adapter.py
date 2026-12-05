@@ -4,6 +4,7 @@ No oracle/model fixture is opened here. All embeddings are database AI columns;
 all candidate selection, ranks, RRF and legality checks execute as SQL.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime as dt
 import fcntl
@@ -115,7 +116,14 @@ class DatabaseAdapter:
             self.verify_listener()
         self.write_lock = threading.RLock()
         self.snapshot_lock = threading.Lock()
+        self.posting_sizes = {}
         self.idle_readers = queue.LifoQueue(maxsize=32)
+        # Restrict simultaneous live SELECTs, preserving capacity for writes,
+        # readiness and statistics on their own service threads.
+        reader_limit = max(2, min(16, len(os.sched_getaffinity(0))))
+        self.live_slots = threading.BoundedSemaphore(reader_limit)
+        self.audit_stream = None
+        self.audit_epoch = None
         self.audit_lock = threading.Lock()
         self.lifecycle = threading.Condition()
         self.active = 0
@@ -173,11 +181,25 @@ class DatabaseAdapter:
                 conn.close()
 
     @contextlib.contextmanager
-    def search_connection(self):
+    def search_connection(self, *, check_alive=False):
         try:
             conn = self.idle_readers.get_nowait()
         except queue.Empty:
             conn = None
+        if conn is not None and conn.open and check_alive:
+            # Validate an idle socket before issuing a write or starting a new
+            # readiness snapshot. Reconnect through open_connection to restore
+            # all session settings. Never replay a transaction in this path.
+            try:
+                conn.ping(reconnect=False)
+            except pymysql.OperationalError as error:
+                if error.args[0] not in (2006, 2013):
+                    if conn.open:
+                        conn.close()
+                    raise
+                if conn.open:
+                    conn.close()
+                conn = None
         if conn is None or not conn.open:
             conn = self.open_connection()
         try:
@@ -248,6 +270,73 @@ class DatabaseAdapter:
             raise AdapterError('invalid query vector', 400)
         return encoded(value)
 
+    def sparse_fusion_plan(self, body, identity, term, audit_pred, audit_args):
+        """Rank every logical route over one row per eligible sparse document."""
+        tenant = self.identities[identity]['tenant_id']
+        routes = body['routes']
+        post_pred, post_args = self.predicate(identity, body.get('filter', {}), 'p')
+        ctes, args, vector_args, logical_routes = [], [], [], []
+        features = {}
+        columns = ['p.tenant_id','p.doc_id','p.content_version',
+                   f'IF(d.content_version=p.content_version AND ({audit_pred}),1,0) AS legal']
+        join_lexical = ''
+        if 'fts' in routes:
+            text = body.get('text')
+            if not isinstance(text, str) or not text:
+                raise AdapterError('fts requires nonempty text', 400)
+            budget = int(self.quality['budgets']['fts'])
+            match = 'MATCH(d.title,d.description) AGAINST (%s IN NATURAL LANGUAGE MODE)'
+            ctes.append(f"""lexical AS (
+                SELECT d.tenant_id,d.doc_id,d.content_version,{match} AS relevance FROM docs d
+                WHERE {audit_pred} AND {match} ORDER BY relevance DESC,d.doc_id LIMIT {budget})""")
+            args.extend([text] + audit_args + [text])
+            join_lexical = """LEFT JOIN lexical l ON l.tenant_id=p.tenant_id AND l.doc_id=p.doc_id
+                                AND l.content_version=p.content_version"""
+        for route in routes:
+            weight = float(self.quality['weights'][route])
+            budget = int(self.quality['budgets'][route])
+            if not 1 <= budget <= 10000 or not math.isfinite(weight) or weight <= 0:
+                raise AdapterError('invalid frozen route parameters')
+            if route == 'fts':
+                signature = ('fts',)
+                columns.extend(['l.doc_id IS NOT NULL AS has_fts','l.relevance AS value_fts'])
+                features[signature] = ('fts', 'DESC')
+            else:
+                col = 'text_vec' if route == 'text_text' else 'image_vec'
+                vector = self.vector(body.get('image_vector' if route == 'image_image' else 'text_vector'))
+                signature = (col, vector)
+                if signature not in features:
+                    name = str(len(features))
+                    columns.extend([f'd.{col} IS NOT NULL AS has_{name}',
+                                    f'cosine_distance(d.{col},%s) AS value_{name}'])
+                    vector_args.append(vector)
+                    features[signature] = (name, 'ASC')
+            name, _ = features[signature]
+            logical_routes.append((name, budget, weight))
+        ctes.append(f"""eligible AS (
+            SELECT /*+ LEADING(p d) USE_NL(d) */ {','.join(columns)}
+            FROM doc_tags p JOIN docs d ON d.tenant_id=p.tenant_id AND d.doc_id=p.doc_id
+            {join_lexical}
+            WHERE p.tenant_id=%s AND p.tag_hash IN (%s,'*')
+            AND (p.tag_hash<>'*' OR NOT EXISTS (
+                SELECT 1 FROM doc_tags exact_tag WHERE exact_tag.tenant_id=p.tenant_id
+                AND exact_tag.doc_id=p.doc_id AND exact_tag.tag_hash=%s))
+            AND {post_pred})""")
+        args.extend(audit_args + vector_args + [tenant, term, term] + post_args)
+        ranks = [f'ROW_NUMBER() OVER(ORDER BY has_{n} DESC,value_{n} {order},doc_id) AS rank_{n}'
+                 for n, order in features.values()]
+        ctes.append('ranked AS (SELECT eligible.*,'+','.join(ranks)+' FROM eligible)')
+        contributions, candidates = [], []
+        for name, budget, weight in logical_routes:
+            allowed = f'(has_{name} AND rank_{name}<={budget})'
+            candidates.append(allowed)
+            contributions.append(f'IF({allowed},{weight:e}/(60+rank_{name}),0)')
+        ctes.append('fused AS (SELECT tenant_id,doc_id,content_version,legal,'+
+                    '+'.join(contributions)+' AS score FROM ranked WHERE '+' OR '.join(candidates)+')')
+        sort = 'ORDER BY score DESC,doc_id'
+        return ('WITH '+','.join(ctes)+f""" SELECT tenant_id,doc_id,content_version,score,legal,
+                ROW_NUMBER() OVER({sort})<={body['top_k']} AS is_hit FROM fused {sort}"""), args
+
     def search_sql(self, body, identity):
         if body.get('model_version') != self.version or body.get('mode') != 'ann' or body.get('rerank') is not False:
             raise AdapterError('model/mode/rerank mismatch', 400)
@@ -257,8 +346,26 @@ class DatabaseAdapter:
             raise AdapterError('invalid routes', 400)
         if type(top_k) is not int or not 1 <= top_k <= self.quality['max_top_k']:
             raise AdapterError('invalid top_k', 400)
-        pred, filter_args = self.predicate(identity, body.get('filter', {}))
-        ctes, union, args = [], [], []
+        filters = body.get('filter', {})
+        audit_pred, audit_args = self.predicate(identity, filters)
+        pred, filter_args = audit_pred, audit_args
+        route_ctes, ranked_routes, args = [], [], []
+        shared_routes = {}
+        # Prefer the smallest measured posting list. Popular tags, unknown
+        # tags and requests without tag filters use the ordinary ANN index.
+        tenant = self.identities[identity]['tenant_id']
+        sparse = False
+        if filters.get('tags_all') and any(r != 'fts' for r in routes):
+            terms = (hashlib.sha256(tag.encode('utf-8')).hexdigest() for tag in filters['tags_all'])
+            estimate, term = min((self.posting_sizes.get((tenant, term), math.inf), term) for term in terms)
+            sparse = estimate <= min(self.quality['budgets'][r] for r in routes if r != 'fts')
+            if sparse and len(routes) > 1:
+                return self.sparse_fusion_plan(body, identity, term, audit_pred, audit_args)
+            if sparse:
+                route_ctes.append("""matching_ids AS (
+                    SELECT DISTINCT i.doc_id FROM doc_tags i
+                    WHERE i.tenant_id=%s AND i.tag_hash IN (%s,'*'))""")
+                args.extend((tenant, term))
         for i, route in enumerate(routes):
             budget = int(self.quality['budgets'][route])
             weight = float(self.quality['weights'][route])
@@ -272,41 +379,81 @@ class DatabaseAdapter:
                 # The optimizer extracts FTS scan candidates from boolean MATCH
                 # predicates, not numeric comparisons of their relevance score.
                 query = f'SELECT d.tenant_id,d.doc_id,d.content_version,{score} AS distance FROM docs d WHERE {pred} AND {score} ORDER BY distance DESC,d.doc_id LIMIT {budget}'
-                args.extend([text] + filter_args + [text])
+                route_args = [text] + filter_args + [text]
                 order = 'distance DESC,doc_id'
             else:
                 col = 'text_vec' if route == 'text_text' else 'image_vec'
                 vector = self.vector(body.get('image_vector' if route == 'image_image' else 'text_vector'))
-                # The ANN candidate budget is fixed for both load and quality.
-                query = f'SELECT d.tenant_id,d.doc_id,d.content_version,cosine_distance(d.{col},%s) AS distance FROM docs d WHERE {pred} AND d.{col} IS NOT NULL ORDER BY cosine_distance(d.{col},%s) APPROXIMATE LIMIT {budget}'
-                args.extend([vector] + filter_args + [vector])
+                if sparse and len(routes) == 1 and float(f'{weight:e}') / (60 + budget) >= sys.float_info.min:
+                    # The posting's independently maintained metadata determines
+                    # eligibility. The same PK probe that obtains the live
+                    # vector also audits the candidate's version and access.
+                    post_pred, post_args = self.predicate(identity, filters, 'p')
+                    order_by = 'ORDER BY distance, doc_id'
+                    rank = f'ROW_NUMBER() OVER({order_by})'
+                    statement = f"""WITH scored AS (
+                      SELECT /*+ LEADING(p d) USE_NL(d) */ p.tenant_id,p.doc_id,p.content_version,
+                          cosine_distance(d.{col},%s) AS distance,
+                          IF(d.content_version=p.content_version AND ({audit_pred}),1,0) AS legal
+                      FROM doc_tags p JOIN docs d ON d.tenant_id=p.tenant_id AND d.doc_id=p.doc_id
+                      WHERE p.tenant_id=%s AND p.tag_hash IN (%s,'*')
+                        AND (p.tag_hash<>'*' OR NOT EXISTS (
+                            SELECT 1 FROM doc_tags exact_tag WHERE exact_tag.tenant_id=p.tenant_id
+                            AND exact_tag.doc_id=p.doc_id AND exact_tag.tag_hash=%s))
+                        AND {post_pred} AND d.{col} IS NOT NULL
+                      ORDER BY distance,p.doc_id LIMIT {budget})
+                      SELECT tenant_id,doc_id,content_version,{weight:e}/(60+{rank}) AS fusion_score,
+                             legal,{rank}<={top_k} AS is_hit
+                      FROM scored {order_by}"""
+                    return statement, [vector] + audit_args + [tenant, term, term] + post_args
+                if sparse:
+                    # Rank the live posting by exact distance. All ACL, tag,
+                    # version and non-null checks remain inside the query.
+                    query = f"""SELECT /*+ LEADING(p d) USE_NL(d) */ d.tenant_id,d.doc_id,d.content_version,
+                        cosine_distance(d.{col},%s) AS distance
+                        FROM matching_ids p JOIN docs d ON d.tenant_id=%s AND d.doc_id=p.doc_id
+                        WHERE {pred} AND d.{col} IS NOT NULL
+                        ORDER BY distance,d.doc_id LIMIT {budget}"""
+                    route_args = [vector, tenant] + filter_args
+                else:
+                    query = f'SELECT d.tenant_id,d.doc_id,d.content_version,cosine_distance(d.{col},%s) AS distance FROM docs d WHERE {pred} AND d.{col} IS NOT NULL ORDER BY cosine_distance(d.{col},%s) APPROXIMATE LIMIT {budget}'
+                    route_args = [vector] + filter_args + [vector]
                 order = 'distance,doc_id'
-            ctes.append(f'route_{i} AS ({query})')
-            union.append(f'SELECT tenant_id,doc_id,content_version,{weight:e}/(60+ROW_NUMBER() OVER(ORDER BY {order})) AS contribution FROM route_{i}')
+            # Equal SQL and bound values name the same candidate scan in this
+            # snapshot. Each logical route still contributes its own rank weight.
+            signature = (query, tuple(route_args))
+            route_name = shared_routes.get(signature)
+            if route_name is None:
+                route_name = f'route_{i}'
+                shared_routes[signature] = route_name
+                route_ctes.append(f'{route_name} AS ({query})')
+                args.extend(route_args)
+            ranked_routes.append(f'SELECT tenant_id,doc_id,content_version,{weight:e}/(60+ROW_NUMBER() OVER(ORDER BY {order})) AS contribution FROM {route_name}')
         # A single route reads distinct primary keys. Its RRF scores strictly
         # decrease with rank while the smallest score is a normal double.
         # Subnormal weights retain the general score/doc_id tie handling.
         if len(routes) == 1 and float(f'{weight:e}') / (60 + budget) >= sys.float_info.min:
-            ctes.append(f'fused AS (SELECT tenant_id,doc_id,content_version,ROW_NUMBER() OVER(ORDER BY {order}) AS route_rank FROM route_0)')
-            score = f'{weight:e}/(60+f.route_rank)'
-            rank = 'f.route_rank'
-            sort = 'f.route_rank'
+            # The independent audit joins against a unique PK. The window
+            # rank and the final ordering can therefore share one ordering.
+            fused = 'SELECT tenant_id,doc_id,content_version,distance FROM route_0'
+            sort = 'f.distance DESC,f.doc_id' if routes[0] == 'fts' else 'f.distance,f.doc_id'
+            rank = f'ROW_NUMBER() OVER(ORDER BY {sort})'
+            score = f'{weight:e}/(60+{rank})'
         else:
-            ctes.append('ranks AS (' + ' UNION ALL '.join(union) + ')')
-            ctes.append('fused AS (SELECT tenant_id,doc_id,content_version,SUM(contribution) AS fusion_score FROM ranks GROUP BY tenant_id,doc_id,content_version)')
+            ranks = ' UNION ALL '.join(ranked_routes)
+            fused = f'SELECT tenant_id,doc_id,content_version,SUM(contribution) AS fusion_score FROM ({ranks}) ranked GROUP BY tenant_id,doc_id,content_version'
             score = 'f.fusion_score'
             sort = 'f.fusion_score DESC,f.doc_id'
             rank = f'ROW_NUMBER() OVER(ORDER BY {sort})'
         # Legality is independently rechecked against the same database snapshot.
         # Preserve bad rows for detection rather than silently filtering them out.
-        args.extend(filter_args)
-        statement = 'WITH ' + ','.join(ctes) + f'''
+        statement = 'WITH ' + ','.join(route_ctes) + f'''
             SELECT f.tenant_id,f.doc_id,f.content_version,{score} AS fusion_score,
-                   IF(d.doc_id IS NOT NULL AND d.content_version=f.content_version AND ({pred}),1,0) AS legal,
+                   IF(d.doc_id IS NOT NULL AND d.content_version=f.content_version AND ({audit_pred}),1,0) AS legal,
                    {rank} <= {top_k} AS is_hit
-            FROM fused f LEFT JOIN docs d ON d.tenant_id=f.tenant_id AND d.doc_id=f.doc_id
+            FROM ({fused}) f LEFT JOIN docs d ON d.tenant_id=f.tenant_id AND d.doc_id=f.doc_id
             ORDER BY {sort}'''
-        return statement, args
+        return statement, args + audit_args
 
     @staticmethod
     def fetch_search_rows(conn, statement, args):
@@ -340,7 +487,8 @@ class DatabaseAdapter:
                 rows = self.fetch_search_rows(saved['conn'], statement, args)
             snapshot_id = checkpoint
         else:
-            rows = self.live_search_rows(statement, args)
+            with self.live_slots:
+                rows = self.live_search_rows(statement, args)
             snapshot_id = self.epoch + ':' + uuid.uuid4().hex
         candidates, hits = [], []
         violations = 0
@@ -356,8 +504,13 @@ class DatabaseAdapter:
         with self.audit_lock:
             chain = hashlib.sha256(self.audit_chain.encode('ascii') + payload).hexdigest()
             # Append the final field to the same JSON object that was hashed.
-            with (self.evidence / (self.epoch + '-audit.jsonl')).open('ab') as stream:
-                stream.write(payload[:-1] + b',"chain":"' + chain.encode('ascii') + b'"}\n')
+            if self.audit_epoch != self.epoch or self.audit_stream is None:
+                if self.audit_stream is not None:
+                    self.audit_stream.close()
+                self.audit_stream = (self.evidence / (self.epoch + '-audit.jsonl')).open('ab')
+                self.audit_epoch = self.epoch
+            self.audit_stream.write(payload[:-1] + b',"chain":"' + chain.encode('ascii') + b'"}\n')
+            self.audit_stream.flush()
             self.audit_chain = chain
             self.audit_queries += 1
             self.audit_violations += violations
@@ -602,6 +755,7 @@ class DatabaseAdapter:
                 self.sql(conn, f"INSERT INTO {self.database}.adapter_owner VALUES('multimodal-throughput-v1')")
         with self.connection() as conn:
             self.sql(conn, 'DROP TABLE IF EXISTS docs')
+            self.sql(conn, 'DROP TABLE IF EXISTS doc_tags')
             self.sql(conn, 'DROP TABLE IF EXISTS events')
             self.sql(conn, 'DROP TABLE IF EXISTS generations')
             for proc, name, absent in [('DROP_AI_MODEL_ENDPOINT', self.endpoint, 11112), ('DROP_AI_MODEL', self.model, 11118)]:
@@ -626,17 +780,74 @@ class DatabaseAdapter:
               image_vec VECTOR({self.dimension}) AI COLUMN(AI_EMBED('{self.model}',
                 JSON_OBJECT('type','image_uri','image_uri',NULLIF(image_uri,''),'image_revision',image_revision),{self.dimension}))
                 WITH(sync_mode='async',max_retries=3),PRIMARY KEY(tenant_id,doc_id))''')
+            self.sql(conn, '''CREATE TABLE doc_tags(
+              tenant_id BIGINT NOT NULL,tag_hash VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,doc_id BIGINT NOT NULL,
+              content_version BIGINT NOT NULL,visibility VARCHAR(16) NOT NULL,
+              allowed_principals JSON NOT NULL,tags JSON NOT NULL,created_at DATETIME(6),
+              PRIMARY KEY(tenant_id,tag_hash,doc_id),KEY by_document(tenant_id,doc_id))''')
             self.sql(conn, 'CREATE TABLE generations(tenant_id BIGINT,doc_id BIGINT,generation BIGINT NOT NULL,deleted BOOL NOT NULL,PRIMARY KEY(tenant_id,doc_id))')
             self.sql(conn, '''CREATE TABLE events(version BIGINT AUTO_INCREMENT PRIMARY KEY,
               identity_name VARCHAR(32) NOT NULL,request_id VARCHAR(256) NOT NULL,
               digest VARCHAR(64) NOT NULL,token VARCHAR(96) NOT NULL,versions JSON,
               UNIQUE KEY request_key(identity_name,request_id),UNIQUE KEY token_key(token))''')
 
+    @staticmethod
+    def tag_projection(bulk=False):
+        source = 'd' if bulk else 'NEW'
+        joined = 'docs d, ' if bulk else ''
+        unnest = 'FROM docs d' if bulk else ''
+        # '*' includes non-string or non-array values conservatively. The
+        # base JSON predicate still establishes membership for every candidate.
+        return f"""SELECT DISTINCT {source}.tenant_id AS tenant_id,
+            CASE WHEN JSON_TYPE(j.item)='STRING' THEN SHA2(JSON_UNQUOTE(j.item),256) ELSE '*' END AS tag_hash,
+            {source}.doc_id AS doc_id
+          FROM {joined}JSON_TABLE({source}.tags,'$[*]' COLUMNS(item JSON PATH '$')) j
+          WHERE JSON_TYPE({source}.tags)='ARRAY' AND JSON_LENGTH({source}.tags)<=16
+          UNION ALL SELECT {source}.tenant_id,'*',{source}.doc_id {unnest}
+          WHERE COALESCE(JSON_TYPE({source}.tags),'NULL')<>'ARRAY' OR JSON_LENGTH({source}.tags)>16"""
+
+    def build_tag_index(self, conn):
+        columns = 'content_version,visibility,allowed_principals,tags,created_at'
+        def metadata(alias):
+            return ','.join(f'{alias}.{name}' for name in columns.split(','))
+        add_tags = f"""INSERT INTO doc_tags(tenant_id,tag_hash,doc_id,{columns})
+            SELECT p.tenant_id,p.tag_hash,p.doc_id,{metadata('NEW')}
+            FROM ({self.tag_projection()}) p"""
+        remove_tags = 'DELETE FROM doc_tags WHERE tenant_id=OLD.tenant_id AND doc_id=OLD.doc_id'
+        self.sql(conn, 'CREATE TRIGGER doc_tags_insert AFTER INSERT ON docs FOR EACH ROW ' + add_tags)
+        self.sql(conn, 'CREATE TRIGGER doc_tags_delete AFTER DELETE ON docs FOR EACH ROW ' + remove_tags)
+        self.sql(conn, f'''CREATE TRIGGER doc_tags_update AFTER UPDATE ON docs FOR EACH ROW
+          BEGIN
+            IF NEW.tenant_id<>OLD.tenant_id OR NEW.doc_id<>OLD.doc_id
+               OR NEW.content_version<>OLD.content_version
+               OR NOT (NEW.created_at<=>OLD.created_at)
+               OR NOT (CAST(NEW.visibility AS BINARY)<=>CAST(OLD.visibility AS BINARY))
+               OR NOT (CAST(NEW.allowed_principals AS BINARY)<=>CAST(OLD.allowed_principals AS BINARY))
+               OR NOT (CAST(NEW.tags AS BINARY)<=>CAST(OLD.tags AS BINARY)) THEN
+              {remove_tags}; {add_tags};
+            END IF;
+          END''')
+        # Install maintenance before the initial scan. Reset holds the write
+        # lock until all indexes are built and the data becomes searchable.
+        self.sql(conn, f'''INSERT INTO doc_tags(tenant_id,tag_hash,doc_id,{columns})
+            SELECT p.tenant_id,p.tag_hash,p.doc_id,{metadata('d')} FROM ({self.tag_projection(bulk=True)}) p
+            JOIN docs d ON d.tenant_id=p.tenant_id AND d.doc_id=p.doc_id
+            ON DUPLICATE KEY UPDATE doc_id=VALUES(doc_id)''')
+
     def indexes(self):
         with self.connection() as conn:
             for col in ('text_vec','image_vec'):
                 self.sql(conn, f'CREATE VECTOR INDEX idx_{col} ON docs({col}) WITH(distance=cosine,type=hnsw,lib=vsag,m=16,ef_construction=200,ef_search=200)')
             self.sql(conn, 'CREATE FULLTEXT INDEX idx_fts ON docs(title,description) WITH PARSER ngram')
+            self.build_tag_index(conn)
+            # This bounded catalogue is an optimizer statistic, never a source
+            # of IDs or membership. The posting lookup itself reads the current
+            # query snapshot; later changes affect results immediately.
+            limit = max(self.quality['budgets'].values())
+            sizes = self.sql(conn, """SELECT tenant_id,tag_hash,COUNT(*) AS n
+                FROM doc_tags GROUP BY tenant_id,tag_hash HAVING COUNT(*)<=%s
+                ORDER BY n, tenant_id,tag_hash LIMIT 8192""", (limit,))
+            self.posting_sizes = {(r['tenant_id'],r['tag_hash']):r['n'] for r in sizes}
 
     def load_base(self, count=None):
         path = self.checked_file('base/documents.jsonl', self.checksum)
@@ -725,6 +936,25 @@ class DatabaseAdapter:
             raise AdapterError('invalid image_revision', 400)
         return value
 
+    def lock_business_row(self, conn, key, columns, values):
+        # Evaluate changes in the same locking read that serializes the upsert.
+        # Bind JSON as a parsed document and compare canonical bytes. Ordinary
+        # string collation can otherwise fold case or ignore trailing spaces.
+        different = []
+        for name in columns:
+            field = f'`{name}`'
+            if name in ('tags', 'allowed_principals'):
+                stored = f'CAST(CAST({field} AS CHAR) AS BINARY)'
+                incoming = "CAST(CAST(JSON_EXTRACT(%s,'$') AS CHAR) AS BINARY)"
+            elif name in ('title', 'description', 'image_uri', 'visibility'):
+                stored, incoming = f'CAST({field} AS BINARY)', 'CAST(%s AS BINARY)'
+            else:
+                stored, incoming = field, '%s'
+            different.append(f'NOT ({stored} <=> {incoming})')
+        changed = ' OR '.join(different) or '0'
+        return self.sql(conn, f'SELECT content_version,({changed}) AS changed FROM docs '
+                        'WHERE tenant_id=%s AND doc_id=%s FOR UPDATE', values + list(key))
+
     def mutate(self, operation, body, identity):
         who = self.identities[identity]
         if identity == 'admin':
@@ -739,7 +969,9 @@ class DatabaseAdapter:
             raise AdapterError('batch_id too long', 400)
         if operation == 'import_batch':
             digest = fingerprint([operation, {k:v for k,v in body.items() if k != 'request_id'}])
-        with self.write_lock, self.connection() as conn:
+        # File SQL changes a session variable and keeps a dedicated connection.
+        manager = self.connection() if operation == 'import_batch' else self.search_connection(check_alive=True)
+        with self.write_lock, manager as conn:
             self.sql(conn, 'START TRANSACTION')
             try:
                 old = self.sql(conn, 'SELECT token,digest FROM events WHERE identity_name=%s AND request_id=%s', (identity,event_id))
@@ -769,7 +1001,6 @@ class DatabaseAdapter:
                         raise AdapterError('invalid write fields', 400)
                     keys = [dict(tenant_id=who['tenant_id'],doc_id=body['doc_id'])]
                     pk = (who['tenant_id'],body['doc_id'])
-                    existing = self.sql(conn, 'SELECT doc_id FROM docs WHERE tenant_id=%s AND doc_id=%s FOR UPDATE', pk)
                     if operation == 'delete':
                         if set(body) - {'request_id','doc_id'}:
                             raise AdapterError('delete accepts only doc_id/request_id',400)
@@ -777,11 +1008,13 @@ class DatabaseAdapter:
                     else:
                         columns = [k for k in FIELDS if k in body]
                         vals = [self.field_value(k,body[k]) for k in columns]
+                        existing = self.lock_business_row(conn, pk, columns, vals)
                         if existing:
-                            if columns:
-                                changed = ' OR '.join('NOT (`%s` <=> %%s)' % k for k in columns)
+                            if existing[0]['changed']:
+                                new_version = max(version, existing[0]['content_version'] + 1)
                                 assignments = ','.join('`%s`=%%s' % k for k in columns)
-                                self.sql(conn, f'UPDATE docs SET content_version=IF({changed},%s,content_version),{assignments} WHERE tenant_id=%s AND doc_id=%s', vals+[version]+vals+list(pk))
+                                self.sql(conn, f'UPDATE docs SET content_version=%s,{assignments} WHERE tenant_id=%s AND doc_id=%s',
+                                         [new_version]+vals+list(pk))
                         else:
                             if set(columns) != set(FIELDS):
                                 raise AdapterError('new rows require all business fields', 400)
@@ -811,7 +1044,7 @@ class DatabaseAdapter:
 
     def wait_ready(self, body, identity):
         deadline = time.monotonic() + self.timeout(body)
-        with self.connection() as conn:
+        with self.search_connection(check_alive=True) as conn:
             versions = self.event(conn, body['commit_token'], identity)
             while time.monotonic() < deadline:
                 self.snapshot(conn)
@@ -840,7 +1073,7 @@ class DatabaseAdapter:
     def checkpoint(self, body, identity):
         deadline=time.monotonic()+self.timeout(body)
         with self.write_lock:
-            with self.connection() as conn:
+            with self.search_connection(check_alive=True) as conn:
                 for token in body['commit_tokens']:
                     self.event(conn, token, identity)
             manager = self.connection()
@@ -943,7 +1176,7 @@ class DatabaseAdapter:
 
     def stats(self, body, identity):
         result=self.resources()
-        with self.connection() as conn:
+        with self.search_connection(check_alive=True) as conn:
             result.update(self.tasks(conn))
         result['oldest_task_age_seconds']=max(0,float(result['oldest_task_age_seconds']))
         return result
@@ -956,6 +1189,12 @@ class DatabaseAdapter:
                         checked_queries=self.audit_queries,violations=self.audit_violations,
                         scope='candidates_and_results',scenario=self.scenario,round=self.round,
                         evidence_chain=self.audit_chain)
+
+    def close_audit(self):
+        with self.audit_lock:
+            if self.audit_stream is not None:
+                self.audit_stream.close()
+                self.audit_stream = None
 
     def capabilities(self, body, identity):
         self.resources()
@@ -1078,6 +1317,37 @@ def handler(adapter):
     return Handler
 
 
+class SearchHTTPServer(ThreadingHTTPServer):
+    request_queue_size = socket.SOMAXCONN
+
+    def __init__(self, address, adapter):
+        self.adapter = adapter
+        self.workers = ThreadPoolExecutor(max_workers=64, thread_name_prefix='search-http')
+        self.slots = threading.BoundedSemaphore(64)
+        super().__init__(address, handler(adapter))
+
+    def process_request(self, request, address):
+        self.slots.acquire()
+        try:
+            self.workers.submit(self.run_request, request, address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def run_request(self, request, address):
+        try:
+            self.process_request_thread(request, address)
+        finally:
+            self.slots.release()
+
+    def service_actions(self):
+        self.adapter.reap_snapshots()
+
+    def server_close(self):
+        super().server_close()
+        self.workers.shutdown()
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config',type=Path,required=True)
@@ -1111,14 +1381,9 @@ def main():
     if args.check:
         adapter.close_snapshots()
         adapter.close_idle_readers()
+        adapter.close_audit()
         return
-    class Server(ThreadingHTTPServer):
-        request_queue_size = socket.SOMAXCONN
-
-        def service_actions(self):
-            adapter.reap_snapshots()
-
-    server=Server((adapter.config['listen_host'],adapter.config['listen_port']),handler(adapter))
+    server=SearchHTTPServer((adapter.config['listen_host'],adapter.config['listen_port']),adapter)
     print('Listening on http://%s:%s' % server.server_address,flush=True)
     try:
         server.serve_forever()
@@ -1126,6 +1391,7 @@ def main():
         server.server_close()
         adapter.close_snapshots()
         adapter.close_idle_readers()
+        adapter.close_audit()
 
 
 if __name__=='__main__':
